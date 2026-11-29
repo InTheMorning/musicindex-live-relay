@@ -19,23 +19,28 @@ state model. Those choices constrain three other repositories.
 
 By default the relay binds to `127.0.0.1:8018`. It serves these routes at whatever origin and path layout the host chooses to expose:
 
-```text
-POST /v1/liveitems
-POST /v1/liveitems/reserved
-GET  /v1/liveitems/reserved
-DELETE /v1/liveitems/reserved/{event_id}
-GET  /v1/liveitems/{event_id}/metadata
-POST /v1/liveitems/{event_id}/keepalive
-GET  /v1/liveitems/{event_id}/remoteValue
-GET  /v1/liveitems/{event_id}/events
-POST /v1/liveitems/{event_id}/display
-GET  /v1/liveitems/{event_id}/display
-GET  /v1/liveitems/{event_id}/display/events
-PUT  /v1/liveitems/{event_id}/artwork/{sha256}
-GET  /v1/liveitems/{event_id}/artwork/{sha256}
-GET  /socket.io/*
-GET  /v1/liveitems/info
-```
+| Method | Path | Caller | Credential | Function | Section |
+|---|---|---|---|---|---|
+| `POST` | `/v1/liveitems` | Broadcaster | None | Creates an ephemeral live item. `/v1/liveitems/` gives the same result. | Create Live Item |
+| `POST` | `/v1/liveitems/reserved` | Operator | Admin token | Reserves a live item (ADR 0001). | Reserve Live Item |
+| `GET` | `/v1/liveitems/reserved` | Operator | Admin token | Lists the reserved items (ADR 0001). | List Reserved Items |
+| `DELETE` | `/v1/liveitems/reserved/{event_id}` | Operator | Admin token | Deletes one reserved item (ADR 0001). | Delete Reserved Item |
+| `POST` | `/v1/liveitems/{event_id}/metadata` | Broadcaster | Broadcaster token | Publishes the live value. | Publish Metadata |
+| `POST` | `/v1/liveitems/{event_id}/keepalive` | Broadcaster | Broadcaster token | Extends the lease (ADR 0002). | Keep The Event Alive |
+| `GET` | `/v1/liveitems/{event_id}/metadata` | Listener | None | Reads the latest live value on the instant timeline. | Read Latest Metadata |
+| `GET` | `/v1/liveitems/{event_id}/remoteValue` | Listener | None | Reads the latest live value on the listener timeline (ADR 0004). | Read Latest Metadata |
+| Socket.IO | `/socket.io/*`, namespace `/event` | Listener | None | Sends each `remoteValue` update on the listener timeline. | Subscribe With Socket.IO |
+| `GET` | `/v1/liveitems/{event_id}/events` | Listener | None | Sends each `remoteValue` update as SSE on the instant timeline. | Subscribe With SSE |
+| `POST` | `/v1/liveitems/{event_id}/display` | Broadcaster | Broadcaster token | Publishes the display state (ADR 0003). | Display State |
+| `GET` | `/v1/liveitems/{event_id}/display` | Display app | None | Reads the display state (ADR 0003). | Display State |
+| `GET` | `/v1/liveitems/{event_id}/display/events` | Display app | None | Sends each display state as SSE (ADR 0003). | Display State |
+| `PUT` | `/v1/liveitems/{event_id}/artwork/{sha256}` | Broadcaster | Broadcaster token | Uploads one image (ADR 0003). | Display State |
+| `GET` | `/v1/liveitems/{event_id}/artwork/{sha256}` | Display app, listener | None | Reads one image (ADR 0003, ADR 0011). | Display State |
+| `GET` | `/health` | Monitor | None | Gives `ok`. | Health |
+| `GET` | `/v1/liveitems/health` | Monitor | None | Gives `ok`. | Health |
+| `GET` | `/v1/liveitems/info` | Monitor | None | Gives the build values (musicindex ADR 0083). | Build Info |
+
+The column "Section" names the part of "API" below that gives the bodies and the status codes of the route.
 
 The public URLs advertised in RSS should be based on the deployment's external origin. The `api.musicindex.org` examples below show the MusicIndex deployment, not a hosting requirement.
 
