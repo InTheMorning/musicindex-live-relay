@@ -12,6 +12,8 @@ The service is intentionally memory-only for v1. Clients create a live item, rec
 | HitIt | `HitIt` | Registers live items, keeps the event registry and the tokens, and reads snapshots to show what listeners receive. Sends no payloads. |
 | Listener apps | external | Read `remoteValue` over Socket.IO, or the HTTP and SSE fallbacks. |
 
+Socket.IO `remoteValue` is the compatibility path of `musicindex-live-publisher` ADR 0009, section "Two Paths". Podcast apps that exist today use it. The next-generation path of that ADR puts the track data into the HLS stream. The tagger of that path reads the display states from `/display/events` of the relay.
+
 Read `docs/interoperability.md` before you change a route, a body form, or the
 state model. Those choices constrain three other repositories.
 
@@ -29,7 +31,7 @@ By default the relay binds to `127.0.0.1:8018`. It serves these routes at whatev
 | `POST` | `/v1/liveitems/{event_id}/keepalive` | Broadcaster | Broadcaster token | Extends the lease (ADR 0002). | Keep The Event Alive |
 | `GET` | `/v1/liveitems/{event_id}/metadata` | Listener | None | Reads the latest live value on the instant timeline. | Read Latest Metadata |
 | `GET` | `/v1/liveitems/{event_id}/remoteValue` | Listener | None | Reads the latest live value on the listener timeline (ADR 0004). | Read Latest Metadata |
-| Socket.IO | `/socket.io/*`, namespace `/event` | Listener | None | Sends each `remoteValue` update on the listener timeline. | Subscribe With Socket.IO |
+| Socket.IO | `/socket.io/`, namespace `/event`, query `event_id` | Listener | None | Sends each `remoteValue` update on the listener timeline. | Subscribe With Socket.IO |
 | `GET` | `/v1/liveitems/{event_id}/events` | Listener | None | Sends each `remoteValue` update as SSE on the instant timeline. | Subscribe With SSE |
 | `POST` | `/v1/liveitems/{event_id}/display` | Broadcaster | Broadcaster token | Publishes the display state (ADR 0003). | Display State |
 | `GET` | `/v1/liveitems/{event_id}/display` | Display app | None | Reads the display state (ADR 0003). | Display State |
@@ -78,7 +80,7 @@ Each route reads one of two timelines of the same updates:
 
 | Route | Timeline |
 |---|---|
-| Socket.IO `remoteValue`, and the value it sends on connect | Listener |
+| Socket.IO `/socket.io/`, namespace `/event`, query `event_id`: the `remoteValue` message, and the value it sends on connect | Listener |
 | `GET /v1/liveitems/{event_id}/remoteValue` | Listener |
 | `GET /v1/liveitems/{event_id}/events` (SSE) | Instant |
 | `GET /v1/liveitems/{event_id}/metadata` | Instant |
@@ -447,7 +449,7 @@ When the event exists but no metadata has been published yet, this endpoint retu
 
 ### Subscribe With Socket.IO
 
-Socket.IO is the primary app-facing transport because it matches the existing live value implementation used by The Split Kit.
+Socket.IO is the primary app-facing transport of the relay because it matches the existing live value implementation used by The Split Kit. In the full chain, it is the compatibility path of `musicindex-live-publisher` ADR 0009.
 
 Connect to namespace `/event` with `event_id` in the query string. Replace the origin with the relay host's public origin:
 
