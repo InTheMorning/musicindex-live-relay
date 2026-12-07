@@ -107,6 +107,7 @@ work is open. It does not give the status of each ADR again.
 
 ### Open Work
 
+- ADR 0014 waits for the operator to accept it.
 - ADR 0004 waits for the visual gate of
   `docs/reviews/adr-0004-implementation-review.md`: a Socket.IO app check.
 - The release workflow of ADR 0010 has not run. The Docker build and the
@@ -130,6 +131,8 @@ cargo clippy -- -D warnings
 
 ## Conventions
 
+Advisory. No decision owns these conventions.
+
 - Rust edition 2024. `cargo fmt` defaults. No `rustfmt.toml`.
 - Types and enums use PascalCase. Functions, variables, and modules use
   snake_case. Constants use SCREAMING_SNAKE_CASE.
@@ -141,91 +144,81 @@ cargo clippy -- -D warnings
 
 ## Foundational Mandates
 
+Each rule names its owner. A rule marked "Advisory" has no owning decision.
+
 ### 1. The Wire Format Is A Public Contract
 
-- Listener apps read `remoteValue`. The payload shape they receive is a public
-  contract. Do not change a field name or a nesting level without an ADR.
-- **The relay separates the wrapped body from the direct body by exact key
-  match.** A body with exactly the keys `event_id` and `metadata` is wrapped.
-  Any other object is a direct live value payload. A change to that rule breaks
-  `musicindex-live-publisher`, which has a test that asserts against it.
-- A direct payload passes through without interpretation. Do not add a field to
-  it and do not reorder it.
+- A body with exactly the keys `event_id` and `metadata` is wrapped. Each
+  other object is a direct payload (ADR 0014 R-WIRE-1, guard
+  `tests/api.rs` `direct_payload_with_event_id_and_metadata_keys_is_not_misparsed_as_wrapped`).
+  `musicindex-live-publisher` has a test that depends on this rule.
+- A direct payload passes through unchanged (ADR 0014 R-WIRE-2, guard
+  `tests/api.rs` `direct_remote_value_publish_is_accepted_and_returned_raw`).
+- The create response fields, the status codes, the error codes and the
+  Socket.IO names are a public contract. A change that breaks a client needs
+  an ADR with a transition plan (ADR 0014 R-WIRE-3).
+- An unknown event gives `404`. HitIt uses it to find a dead event (ADR 0014
+  R-WIRE-4, guard `tests/api.rs` `unknown_event_id_returns_404`).
 
 ### 2. ADR-First
 
-- Do not implement an architectural change before an ADR in `docs/adr/` records
-  it.
-- A status is one of `Proposed`, `Accepted`, `Implemented`, or
-  `Superseded by ADR NNNN`, each with a date.
-- `Implemented` needs a named artifact: a review, a checklist with no open
-  gates, or a completed task series.
-- Amend an ADR in place only when the amendment does not reverse a decision,
-  and add a dated sentence that says what changed.
-- An ADR that changes an earlier ADR has the line
-  `- Changes: ADR NNNN items ...`. The changed ADR gets the line
-  `- Changed by: ADR MMMM` in the same commit. The owner is the
+- The `- Changes:`, `- Changed by:` and `- Bar:` lines follow the
   project-baseline skill, section "A Binding Rule Lives In A Decision
-  Record". The test `tests/adr_links.rs` runs `check_adr_links.py` in
-  `cargo test` and enforces it.
-- Each current ADR from number 0010 has one `- Bar:` line. An ADR with a
-  `- Supersedes:` line needs no `- Bar:` line. The owner is the same section
-  of the project-baseline skill. The same test gives `--bar-from 0010` to the
-  script and enforces it.
+  Record". `tests/adr_links.rs` runs `check_adr_links.py` with
+  `--bar-from 0010` in `cargo test` and enforces them.
+- Advisory: do not implement an architectural change before an ADR in
+  `docs/adr/` records it.
+- Advisory: a status is one of `Proposed`, `Accepted`, `Implemented`, or
+  `Superseded by ADR NNNN`, each with a date. `Implemented` needs a named
+  artifact: a review, a checklist with no open gates, or a completed task
+  series.
+- Advisory: amend an ADR in place only when the amendment does not reverse a
+  decision, and add a dated sentence that says what changed.
 
 ### 3. Documentation Discipline
 
-- Documentation lives under `docs/`, in `adr/`, `plans/`, `tasks/`, `reviews/`,
-  `runbooks/`, `architecture/`, and `research/`. Keep the repository root
-  small.
-- Write documentation prose in ASD-STE100 Simplified Technical English. Short
-  sentences, active voice, no semicolons, and one instruction for each
-  sentence.
-- Update `docs/README.md` when a document is added.
-- `README.md` is the API reference for client authors. Keep every route,
-  status code, and body example correct. A wrong example here becomes a defect
-  in another repository.
+- Documentation lives under `docs/` in the folders of the
+  repo-docs-organizer skill, and `docs/README.md` is the index.
+- Prose is in ASD-STE100 Simplified Technical English (global `CLAUDE.md`
+  §Prose Is Written In Simplified Technical English).
+- Advisory: `README.md` is the API reference for client authors. Keep every
+  route, status code, and body example correct. A wrong example becomes a
+  defect in a different repository.
 
 ### 4. Payment Safety
 
-This service carries payment routing to listener apps.
+This service carries payment routing to listener apps. A stale snapshot
+sends listener boosts to a track that is not playing.
 
-- **A stale snapshot sends listener boosts to a track that is not playing.**
-  Never serve a snapshot that the current broadcaster did not publish. This is
-  the reason a restart must not restore a stored payload.
-- A publish needs a valid broadcaster token. Compare token hashes in constant
-  time with `subtle`. Never compare with `==`.
-- Store a SHA-256 hash of a token. Never store the token.
-- A `404` for an unknown event is load-bearing. A control surface uses it to
-  detect a dead event. Do not change it to a `200` with an empty body.
+- A restart never restores a snapshot (ADR 0001, ADR 0002).
+- Token comparison is constant time with `subtle` (ADR 0001 §Invariants,
+  guard `src/lib.rs` `both_token_checks_use_the_constant_time_comparison`).
+- The relay stores a SHA-256 hash of a token and never the token (ADR 0001
+  §Invariants, guard `tests/api.rs`
+  `the_state_file_holds_the_token_hash_and_never_the_token`).
 
 ### 5. Resource Limits
 
-- Every limit is configurable and has a default: active events, SSE
-  connections, event TTL, publish rate, and create rate.
-- ADR 0007 adds three more: listener connections and listener connects for
-  each client, and Socket.IO connections for the full relay.
-- ADR 0008 adds two timeouts: one for the request head and an idle
-  connection, and one deadline for the request body.
-- `POST /v1/liveitems` is public. Any new route that consumes durable storage
-  must need a credential, or it is an unbounded growth surface.
-- The replay buffer holds a fixed number of updates for each event. Keep the
-  bound.
+- Each store, queue, map and buffer has a bound. A count, a rate or a time
+  that an operator can need to change is an environment variable with a
+  `DEFAULT_` constant. A fixed protocol bound is a named constant (ADR 0014
+  R-BOUND-1).
+- A route that consumes durable storage needs a credential, because
+  `POST /v1/liveitems` is public (ADR 0001, ADR 0014 R-BOUND-2).
 
 ### 6. State Model Honesty
 
-- An ephemeral event lives in memory only, and it dies on a process restart
-  or after the idle TTL. A reserved event survives both. After a restart it
-  serves no snapshot until the next publish: `remoteValue` gives `{}` and the
-  metadata route gives `404 metadata_not_found` (ADR 0001).
-- The display state and the images of a reserved event (ADR 0003, ADR 0011)
-  live in memory only. A restart gives `{"track": null}` and no image. A lease expiry
-  sets the state to `{"track": null}` and removes the images.
-- Consumers depend on those two death modes and work around them. A change to
-  either one is an interoperability change. Record it in
-  `docs/interoperability.md` in the same commit.
+- An ephemeral event and a reserved event stop in different ways (ADR 0001,
+  ADR 0002). "Current State" above gives each way.
+- The display state and the images of a reserved event live in memory only
+  (ADR 0003, ADR 0011).
+- A change to how an event stops, to the state model, or to a limit that a
+  consumer works around also changes `docs/interoperability.md` in the same
+  commit (ADR 0014 R-WIRE-5).
 
 ### 7. Test Strategy
+
+Advisory. No decision owns these rules.
 
 - `tests/api.rs` holds the HTTP integration tests. Every route has one.
 - Every status code named in `README.md` has a test.
