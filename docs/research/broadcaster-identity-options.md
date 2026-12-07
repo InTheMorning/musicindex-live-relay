@@ -39,40 +39,9 @@ The open question is only this: **how does a broadcaster get a credential?**
 
 ## Prior Art
 
-Read on 2026-09-06 from the cloned repositories.
-
-### CurioHoster delegates identity to Alby
-
-`curiohoster/sk/generateguid.js` is the create-event handler for The Split Kit.
-It reads a JWT from a cookie, verifies it with the Alby secret, calls
-`https://api.getalby.com/user/value4value`, and takes the returned
-`lightning_address` as the user. It stores `{ guid, lightning_address,
-eventName }`.
-
-There is no account system for this path. Identity is delegated.
-
-### The Split Box keys users by address
-
-`thesplitbox/server/stores/inMemoryStore.js` stores settings with
-`saveSettings(address, settings)` and reads them with `fetchSettings(address)`.
-The Lightning address is the user key. The same model as CurioHoster.
-
-### Neither has rate limiting
-
-A search for a rate limit, a throttle, or a limiter in both repositories returns
-nothing.
-
-### The subscriber side is a capability URI
-
-`thesplitkit/src/lib/Share/Share.svelte` builds
-`<podcast:liveValue uri="..." protocol="socket.io"/>` for the operator to paste
-into an RSS feed. An unguessable URI is the whole access control for listeners.
-That model works for readers and does not answer the create question.
-
-### Nostr is not used for authentication
-
-`thesplitbox/nostr.js` sends zap receipts, kind 9734. It is a payment artifact,
-not a credential.
+The prior art is in the private repository `musicindex-research`, file
+`research_notes/broadcaster-identity/2026-09-06-prior-art.md`. It describes
+third-party code, so it is not in this public repository.
 
 ## One Fact That Changes The Options
 
@@ -145,8 +114,7 @@ identity.
 The caller states a Lightning address and proves control, for example with an
 LNURL-auth style challenge or a signed message.
 
-- For: the same identity shape as CurioHoster and The Split Box, with no
-  dependency on one custodial provider. Self-custodial operators are included.
+- For: no dependency on one custodial provider. Self-custodial operators are included.
 - Against: the most protocol work of any option. The proof mechanism must be
   chosen, implemented, and tested on both sides, and wallet support varies.
 
@@ -182,8 +150,7 @@ operator decided that it will not stay private.
   serves?
 - Is a forwarded-address header trustworthy in the planned deployment? Option B
   depends on it.
-- What abuse has actually happened on comparable relays? The prior art has no
-  rate limiting at all, which suggests either low abuse or unreported abuse.
+- What abuse has actually happened on comparable relays?
 - Should the reserved item class of ADR 0001 need a higher trust level than an
   ephemeral one, given it consumes durable storage?
 - Does the admin token of ADR 0001 become the operator credential of the chosen
@@ -198,7 +165,4 @@ the store boundary and the no-payload rule do not depend on identity.
 
 - `docs/interoperability.md`
 - `docs/adr/0001-reserved-live-items.md`
-- `curiohoster/sk/generateguid.js`
-- `thesplitbox/server/stores/inMemoryStore.js`
-- `thesplitkit/src/lib/Share/Share.svelte`
 - `v4vmm`: `docs/adr/0059-broadcast-control-surface.md`

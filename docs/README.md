@@ -207,5 +207,5 @@ Packet for ADR 0012, the play identifier. ADR 0013 owns its rules.
 ## Research
 
 - [Broadcaster identity options](research/broadcaster-identity-options.md) —
-  seven viable credential models with evidence from the cloned prior art, and
-  the availability defect that makes a decision necessary
+  seven viable credential models, and the availability defect that makes a
+  decision necessary
