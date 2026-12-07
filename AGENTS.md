@@ -8,52 +8,61 @@ state model. Three other repositories depend on those choices.
 
 ## Current State
 
-`docs/README.md` lists each ADR with its status, each plan and each task
-packet.
+`docs/README.md` lists each ADR with its status and its artifact, each plan
+and each task packet. This section tells what the relay does now and which
+work is open. It does not give the status of each ADR again.
 
-- No one runs the relay in production. A change needs no transition period
-  for an older client.
+- The relay runs in production on `api.musicindex.org` in Docker Compose,
+  and the operator's station uses a reserved event there. Listener apps that
+  the operator does not control can read Socket.IO `remoteValue`. A change
+  that breaks a client needs an ADR with a transition plan (operator choice
+  of 2026-12-06).
+  - `ADMIN_TOKEN` is set, and the service `live-relay` keeps the state file
+    on the named volume `stophammer_live-relay-state`. The check procedure
+    is in `docs/runbooks/reserved-live-items.md`, section "The Docker
+    Compose Form".
+  - The deploy does not use the files of ADR 0010.
 - An ephemeral event lives in memory only. A restart or the idle TTL removes
   it.
-- A reserved event survives a restart and the idle TTL. A restart restores
-  its identity and its token hash, but never its snapshot (ADR 0001). Until
+- A reserved event survives a restart and the idle TTL (ADR 0001). A restart
+  restores its identity and its token hash, but never its snapshot. Until
   the next publish, `remoteValue` gives `{}` and the metadata read gives
   `404 metadata_not_found`.
-- The lease operates and has tests (ADR 0002).
-- ADR 0001, reserved live items, has the status `Implemented`. The review is
-  `docs/reviews/adr-0001-implementation-review.md`, and each ADR 0001
-  invariant has a test. `POST /v1/liveitems/reserved` writes the identity of
-  a reserved event to a SQLite file, and the relay reads that file at startup.
-  `GET /v1/liveitems/reserved` lists the reserved events, and
-  `DELETE /v1/liveitems/reserved/{event_id}` deletes one permanently. Until a
-  later identity decision, only the operator makes a reserved event, with the
-  admin token (ADR 0001).
-- `docs/runbooks/reserved-live-items.md` holds the operator procedures for
-  reserved events, for a systemd unit and for Docker Compose. A corrupt state file stops the relay at startup, and the
-  unit stops after five failed starts.
-- `tools/relay-event` is the operator command for the Docker Compose form.
-  It reserves, lists and deletes a reserved event through SSH. Only the
-  operator reserves an event, and gives the token file to a broadcaster by
-  hand (operator choice of 2026-11-21). No test in the gate runs the command.
-- The relay runs on `api.musicindex.org`, and the operator's station uses a
-  reserved event there. HitIt has no packet yet to reserve an event from
-  the app.
-- ADR 0003, display state and artwork, has the status `Implemented`. The
-  review is `docs/reviews/adr-0003-implementation-review.md`.
-  - A reserved event has a display state, with `POST` and
-    `GET /v1/liveitems/{event_id}/display` and the SSE stream
+- Only the operator makes a reserved event, with the admin token, until a
+  subsequent identity decision (ADR 0001).
+  - `POST /v1/liveitems/reserved` writes the identity of a reserved event
+    to a SQLite state file, and the relay reads that file at startup.
+    `GET /v1/liveitems/reserved` lists the reserved events, and
+    `DELETE /v1/liveitems/reserved/{event_id}` deletes one permanently.
+  - The relay makes the state file with the mode `0600`, and it corrects a
+    wider mode at each start with one warning (ADR 0009).
+  - A corrupt state file stops the relay at startup, and the unit stops
+    after five failed starts.
+  - `docs/runbooks/reserved-live-items.md` holds the operator procedures
+    for a systemd unit and for Docker Compose.
+  - `tools/relay-event` reserves, lists and deletes a reserved event
+    through SSH in the Docker Compose form. The operator gives the token
+    file to a broadcaster by hand (operator choice of 2026-11-21). No test
+    in the gate runs the command.
+- An event is a lease (ADR 0002). It goes off air when its broadcaster
+  stops the keepalive.
+- A reserved event has a display state and an artwork store (ADR 0003).
+  - The display routes are `POST` and
+    `GET /v1/liveitems/{event_id}/display`, and the SSE stream
     `/display/events`.
-  - It has an artwork store, with `PUT` and
-    `GET /v1/liveitems/{event_id}/artwork/{sha256}`. ADR 0011 owns the
-    count of images that an event holds.
+  - The artwork routes are `PUT` and
+    `GET /v1/liveitems/{event_id}/artwork/{sha256}`.
   - A display publish gives `409 artwork_missing` for an image that the
     event does not hold.
   - An ephemeral event gets `409 event_not_reserved`.
-- ADR 0004, a delayed listener timeline for Socket.IO, has the status
-  `Accepted`. Its three task packets are done. ADR 0004 becomes
-  `Implemented` when the visual gate of
-  `docs/reviews/adr-0004-implementation-review.md` closes: a Socket.IO app
-  check. The relay runs on `api.musicindex.org`.
+  - A display track has `artist`, `title` and `artwork`, and can also have
+    `songLine`, `value`, `album`, `playId`, `pubDate` and `funding`. ADR
+    0013 owns the shape and the limit of each optional key, and its section
+    "The Next Key" owns how a key is added.
+- An event keeps each image that its present listener value or a pending
+  listener update names, for the payload image of publisher ADR 0034 (ADR
+  0011). `MAX_EVENT_IMAGES` (default 8) is the limit for each event.
+- Socket.IO has a delayed listener timeline (ADR 0004).
   - The broadcaster sends the delay of a publish in the
     `Listener-Delay-Secs` header.
   - Socket.IO `remoteValue`, and the value it sends on connect, follow the
@@ -62,26 +71,19 @@ packet.
   - SSE, `GET /metadata`, and the display routes are instant.
   - A lease expiry joins the listener timeline with the delay of the
     event's last publish, so its `{}` never arrives before the last block.
-- ADR 0007, listener connection limits for each client, has the status
-  `Implemented`. The artifact is `docs/reviews/adr-0007-review-checklist.md`.
-  The relay limits the listener connections of each client address, and the
-  open Socket.IO connections of the full relay. It trusts `X-Real-IP` only
-  from `TRUSTED_PROXIES`. On `api.musicindex.org` the relay runs in Docker
-  Compose, and `TRUSTED_PROXIES` includes the bridge gateway.
-  - An entry of `TRUSTED_PROXIES` can be a CIDR range. The relay logs one
-    warning after each start when it ignores `X-Real-IP` (amendment of
-    2026-10-18).
-- ADR 0008, read timeouts for each connection, has the status
-  `Implemented`. The artifact is `docs/reviews/adr-0008-review-checklist.md`.
+- The relay limits the listener connections of each client address, and the
+  open Socket.IO connections of the full relay (ADR 0007).
+  - The relay trusts `X-Real-IP` only from `TRUSTED_PROXIES`. An entry can
+    be a CIDR range. On `api.musicindex.org`, `TRUSTED_PROXIES` includes
+    the bridge gateway of Docker Compose.
+  - The relay logs one warning after each start when it ignores
+    `X-Real-IP`.
+- Each connection has read timeouts (ADR 0008).
   - `src/server.rs` replaces `axum::serve`. The relay serves HTTP/1.1 only.
   - `HEADER_READ_TIMEOUT_SECS` (default 10) closes a connection with no full
     request head, and an idle keep-alive connection.
   - `BODY_READ_TIMEOUT_SECS` (default 30) gives `408 request_body_timeout`
     to a body that is not complete in time.
-- ADR 0009, a private state file, has the status `Implemented`. The
-  artifact is `docs/reviews/adr-0009-review-checklist.md`. The relay makes
-  the state file with the mode `0600`, and it corrects a wider mode at each
-  start with one warning.
 - The relay shows its build values in the form of musicindex ADR 0083, which
   owns the rules. `GET /v1/liveitems/info` gives `version`, `git_revision`
   and `built_at`, and `--version` prints one line. `build.rs` calls the crate
@@ -89,11 +91,11 @@ packet.
   `RELAY_GIT_REVISION` and `RELAY_BUILT_AT`. The version in `Cargo.toml` is
   `0.1.0`. The operator selects the first release version and makes the tag
   (R-VERSION-7).
-- ADR 0010, the Linux packages of the relay, has the status `Accepted`.
-  musicindex ADR 0084 owns the set of packages. The files are
-  `packaging/arch/PKGBUILD`, `[package.metadata.deb]` in `Cargo.toml` with
-  `packaging/debian/`, and `Dockerfile`. `packaging/README.md` gives the
-  command for each package.
+- The relay has three Linux packages (ADR 0010). musicindex ADR 0084 owns
+  the set of packages.
+  - The files are `packaging/arch/PKGBUILD`, `[package.metadata.deb]` in
+    `Cargo.toml` with `packaging/debian/`, and `Dockerfile`.
+    `packaging/README.md` gives the command for each package.
   - The unit runs `/usr/bin/musicindex-live-relay` as the system user
     `musicindex-live-relay`.
   - A package does not enable, start or restart the unit.
@@ -101,26 +103,15 @@ packet.
     request. `.github/workflows/release.yml` makes the three packages at a
     tag `v*` and attaches the `.deb` and the Arch package to a draft
     release. The operator makes each tag and publishes the release.
-  - The release workflow has not run. The Docker build and the Arch job are
-    open checks until the first tag.
   - On a GitHub runner, `tests/adr_links.rs` does not run the ADR guard.
-  - The deploy on `api.musicindex.org` does not use these files.
-- ADR 0011, the listener images, has the status `Implemented`. The artifact
-  is `docs/reviews/adr-0011-review-checklist.md`. An event keeps each image
-  that its present listener value or a pending listener update names, for
-  the payload image of publisher ADR 0034. `MAX_EVENT_IMAGES` (default 8) is
-  the limit for each event.
-- ADR 0013, the optional keys of the display track, has the status
-  `Implemented`. The artifact is
-  `docs/reviews/adr-0013-review-checklist.md`. A display track has `artist`,
-  `title` and `artwork`, and can also have `songLine`, `value`, `album`,
-  `playId`, `pubDate` and `funding`. ADR 0013 owns the shape and the limit
-  of each optional key, and its section "The Next Key" owns how a key is
-  added.
-- On `api.musicindex.org`, `ADMIN_TOKEN` is set, and the service
-  `live-relay` keeps the state file on the named volume
-  `stophammer_live-relay-state`. The procedure for the check is in
-  `docs/runbooks/reserved-live-items.md`, section "The Docker Compose Form".
+
+### Open Work
+
+- ADR 0004 waits for the visual gate of
+  `docs/reviews/adr-0004-implementation-review.md`: a Socket.IO app check.
+- The release workflow of ADR 0010 has not run. The Docker build and the
+  Arch job are open checks until the first tag.
+- HitIt has no packet yet to reserve an event from the app.
 - The broadcaster identity model is open. The options are in
   `docs/research/broadcaster-identity-options.md`. It needs an ADR before the
   relay accepts other broadcasters.
@@ -249,8 +240,7 @@ This service carries payment routing to listener apps.
 | `musicindex-live-publisher` | The broadcaster. Sends the direct live value payload. |
 | `HitIt` | Creates live items, keeps the event registry and the tokens, reads snapshots. Sends no payloads. |
 
-The repository of HitIt is `HitIt` (HitIt ADR 0096). Its earlier name was
-`v4vmm`. In ADRs, plans, task packets, reviews and research notes of this
-repository, v4vmm means HitIt.
+In ADRs, plans, task packets, reviews and research notes of this
+repository, `v4vmm` means HitIt (HitIt ADR 0096).
 
 This service has no dependency on either one and must keep none.
