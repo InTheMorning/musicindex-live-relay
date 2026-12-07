@@ -2,7 +2,7 @@
 
 `musicindex-live-relay` is a small Rust service for relaying live metadata updates over HTTP, Socket.IO, and server-sent events.
 
-The service is intentionally memory-only for v1. Clients create a live item, receive a one-time broadcaster token, publish metadata with that token, and public listeners can receive `remoteValue` updates over Socket.IO. HTTP snapshot reads and SSE are kept as fallback/debug transports.
+The service is intentionally memory-only for v1. Clients create a live item and receive a one-time broadcaster token. They publish metadata with that token. Public listeners receive `remoteValue` updates over Socket.IO. HTTP snapshot reads and SSE are fallback and debug transports.
 
 ## Clients And Neighbors
 
@@ -44,7 +44,7 @@ By default the relay binds to `127.0.0.1:8018`. It serves these routes at whatev
 
 The column "Section" names the part of "API" below that gives the bodies and the status codes of the route.
 
-The public URLs advertised in RSS should be based on the deployment's external origin. The `api.musicindex.org` examples below show the MusicIndex deployment, not a hosting requirement.
+Base the public URLs advertised in RSS on the deployment's external origin. The `api.musicindex.org` examples below show the MusicIndex deployment, not a hosting requirement.
 
 All live state is process-local. Restarting the process drops ephemeral live items, broadcaster tokens, latest snapshots, and replay buffers.
 
@@ -94,7 +94,7 @@ with no header and no waiting update changes the listener value at once.
 This is the same behavior as before ADR 0004.
 
 A client that pays from SSE pays before the listener hears the track.
-Only a client that waits for an in-band key may pay from SSE.
+Only a client that waits for an in-band key can pay from SSE.
 
 ## API
 
@@ -375,9 +375,9 @@ Status codes:
 - `413` when the request body exceeds 64 KiB.
 - `429` when per-event publish rate limit is exceeded. A bad `Listener-Delay-Secs` header does not use a slot of this limit.
 
-The `Bearer` scheme is matched case-insensitively (`bearer`, `BEARER`, etc.).
+The relay matches the `Bearer` scheme without regard to case, such as `bearer` and `BEARER`.
 
-The relay distinguishes the wrapped form from the direct form by exact key match: a request body is treated as wrapped only when the JSON object has exactly the two keys `event_id` and `metadata`. Any object with additional keys (or different keys) is treated as a direct live value payload.
+The relay distinguishes the wrapped form from the direct form by exact key match. The relay treats a request body as wrapped only when the JSON object has exactly the two keys `event_id` and `metadata`. The relay treats an object with additional or different keys as a direct live value payload.
 
 ### Keep The Event Alive
 
@@ -407,7 +407,7 @@ Status codes:
 - `409` with error code `lease_expired` when the event holds no snapshot. Publish to bring the event back on air.
 - `429` when the per-event publish rate limit is exceeded. A keepalive shares this limit with a publish.
 
-The `Bearer` scheme is matched case-insensitively (`bearer`, `BEARER`, etc.), the same as a publish.
+The relay matches the `Bearer` scheme without regard to case, such as `bearer` and `BEARER`, as for a publish.
 
 A keepalive never restores a removed snapshot. Only a publish brings an event back on air.
 
@@ -435,8 +435,8 @@ Response:
 
 `renewed_at` is the time of the last publish or keepalive. `lease_expires_at` is `renewed_at` plus `LEASE_SECS`.
 
-Returns `404` when the event does not exist, no metadata has been
-published yet, or the event lease has expired. See "The Lease" above. A
+Returns `404` when the event does not exist, the event has no published
+metadata yet, or the event lease is expired. See "The Lease" above. A
 reserved item that a restart restored has no metadata until its next publish.
 
 The Socket.IO-compatible raw payload is also available at:
@@ -445,7 +445,7 @@ The Socket.IO-compatible raw payload is also available at:
 GET /v1/liveitems/{event_id}/remoteValue
 ```
 
-When the event exists but no metadata has been published yet, this endpoint returns `200 OK` with `{}` (mirrors Socket.IO's initial-emit behavior). It returns `404` only when the event itself does not exist. This route always follows the listener timeline (ADR 0004). See "The Listener Timeline" above.
+When the event exists but has no published metadata yet, this endpoint returns `200 OK` with `{}` (mirrors Socket.IO's initial-emit behavior). It returns `404` only when the event itself does not exist. This route always follows the listener timeline (ADR 0004). See "The Listener Timeline" above.
 
 ### Subscribe With Socket.IO
 
@@ -465,7 +465,7 @@ socket.on("remoteValue", payload => {
 });
 ```
 
-The relay immediately emits the current `remoteValue` payload after a successful connection. If no metadata has been published yet, it emits `{}`. This is the listener timeline value, not always the newest published payload. See "The Listener Timeline" above. A publish with a delay reaches this emit after the delay. Future publishes emit the raw live value payload:
+The relay immediately emits the current `remoteValue` payload after a successful connection. If the event has no published metadata yet, it emits `{}`. This is the listener timeline value, not always the newest published payload. See "The Listener Timeline" above. A publish with a delay reaches this emit after the delay. Future publishes emit the raw live value payload:
 
 ```json
 {
@@ -593,6 +593,7 @@ A display state is one JSON object:
   string of 1 to 512 characters and can have a `label` string of 1 to 128
   characters. The URL uses `http` or `https`, has a host, and has no white
   space or control character. A label has no white space at either end.
+
   Entries cannot repeat a URL or have other keys. `null`, an empty array and
   an array with one incorrect entry give `400 invalid_display`. The relay
   passes the array through without a change (ADR 0013).
@@ -649,9 +650,9 @@ Status codes:
 
 - `200` when the relay accepts the display state.
 - `400` with error code `invalid_display` when the body is not a display
-  state. This includes a URL with a scheme that is not `http` or `https`,
-  a URL that is longer than 2,048 characters, and a `mime` that is not the
-  stored type of the image.
+  state. This includes a URL with a scheme that is not `http` or `https`.
+  It also includes a URL longer than 2,048 characters and a `mime` that differs
+  from the stored type of the image.
 - `401` with error code `missing_bearer_token`, `invalid_bearer_token` or
   `invalid_authorization_header` when the bearer token is missing or
   malformed. These are the codes of a publish.
@@ -725,7 +726,9 @@ replays the display states with a display `seq` greater than that value. With
 no `Last-Event-ID`, the relay first sends the present display state, with its
 present display `seq` as the `id`. Before the first publish, that state is
 `{"track": null}` with the `id` 0. A client thus needs no separate read before
-it subscribes. A state is never sent twice on one stream. The stream sends no
+it subscribes.
+
+The relay never sends a state twice on one stream. The stream sends no
 image bytes. A delete of the item ends the stream.
 
 Status codes:
@@ -853,11 +856,11 @@ An image can go before a display state names it. A broadcaster that gets
 
 ## RSS `podcast:liveValue`
 
-The relay is intended to be advertised from a Podcasting 2.0 live item with an
+The relay is for use with a Podcasting 2.0 live item and an
 experimental `podcast:liveValue` tag. This follows the same idea as The Split
-Kit's live value work: the RSS feed tells podcast apps which live metadata
-transport to use and where to connect, then the live server sends the current
-chapter/value block while the stream is playing.
+Kit's live value work. The RSS feed tells podcast apps which live metadata
+transport to use and where to connect. The live server then sends the current
+chapter/value block while the stream plays.
 
 For this relay, the recommended RSS shape is:
 
@@ -962,10 +965,10 @@ available for clients that deliberately choose the simpler one-way transport.
 
 ### `remoteValue` Payload
 
-Published metadata should use the same shape as the Socket.IO `remoteValue`
-payload. It acts as a live chapter plus a replacement value block, similar to a
-`podcast:valueTimeSplit` in a recorded show, except the active block changes in
-real time instead of being known ahead of time.
+Use the same shape for published metadata and the Socket.IO `remoteValue`
+payload. It acts as a live chapter and a replacement value block. It is similar
+to a `podcast:valueTimeSplit` in a recorded show. The active block changes in
+real time and is not known in advance.
 
 Recommended payload shape:
 
@@ -1006,10 +1009,10 @@ Recommended payload shape:
 }
 ```
 
-When this payload is active, supporting apps should use `value` as the
-current payment split. The static `<podcast:value>` inside the live item remains
-the fallback/default split for apps that do not support `podcast:liveValue`, for
-periods before the first live update, and for reconnect failures.
+When this payload is active, the recommended payment split for apps that support it
+is `value`. The static `<podcast:value>` inside the live item remains
+the fallback/default split for apps that do not support `podcast:liveValue`.
+It also applies before the first live update and for reconnect failures.
 
 ### Health
 
@@ -1042,14 +1045,14 @@ Returns the build values of the relay as one JSON object. The owner of this form
 ```
 
 - `version` is the version of `Cargo.toml`.
-- `git_revision` is the short hash of the commit of the build. It has the suffix `-dirty` when the build had uncommitted changes.
+- `git_revision` is the short hash of the commit of the build. It has the suffix `-dirty` when uncommitted changes were in the build.
 - `built_at` is the build time in UTC.
 
 An unknown value is `null`. The route needs no credential.
 
 ## Configuration
 
-Configuration is read from environment variables.
+The relay reads configuration from environment variables.
 
 | Variable | Default | Description |
 | --- | --- | --- |
@@ -1060,8 +1063,8 @@ Configuration is read from environment variables.
 | `MAX_CREATES_PER_SEC` | `50` | Global cap on `POST /v1/liveitems` per second. Returns 429 when exceeded. |
 | `MAX_PUBLISHES_PER_EVENT_PER_SEC` | `20` | Per-event cap on metadata publishes per second. Keepalives, display publishes and image uploads use the same cap. Returns 429 when exceeded. |
 | `LEASE_SECS` | `90` | Lease duration for an event. Must be 10 or more. See "The Lease" above. |
-| `ADMIN_TOKEN` | not set | The operator credential for the reserve, list and delete routes of reserved items. It must have 16 bytes or more. When it is not set, these routes answer `404` and the relay opens no state file. |
-| `STATE_FILE` | `/var/lib/musicindex-live-relay/reserved-items.sqlite3` | The SQLite file for reserved items. The relay opens it and restores the reserved items only when `ADMIN_TOKEN` is set. The parent directory must exist and be writable. |
+| `ADMIN_TOKEN` | not set | The operator credential for the reserve, list and delete routes of reserved items. Its minimum length is 16 bytes. When the operator does not set it, these routes answer `404` and the relay opens no state file. |
+| `STATE_FILE` | `/var/lib/musicindex-live-relay/reserved-items.sqlite3` | The SQLite file for reserved items. The relay opens it and restores the reserved items only when the operator sets `ADMIN_TOKEN`. The parent directory must exist and be writable. |
 | `MAX_RESERVED_ITEMS` | `100` | Maximum number of reserved items in the state file. |
 | `ARTWORK_MAX_BYTES` | `524288` | The body limit of an image upload, in bytes. See "Image Retention" above. |
 | `MAX_EVENT_IMAGES` | `8` | The highest count of images that one reserved item holds (ADR 0011). Must be 2 or more. See "Image Retention" above. |
@@ -1069,7 +1072,7 @@ Configuration is read from environment variables.
 | `MAX_PENDING_LISTENER_UPDATES` | `64` | The highest count of pending listener updates that the relay keeps for each event (ADR 0004). Must be 1 or more. See "The Listener Timeline" above. |
 | `TRUSTED_PROXIES` | `127.0.0.1,::1` | A comma-separated list of addresses and CIDR ranges that the relay trusts to set `X-Real-IP` (ADR 0007). See "The Client Address" below. |
 | `MAX_LISTENER_CONNECTIONS_PER_CLIENT` | `50` | The highest count of open `/events` and `/display/events` streams, and open Socket.IO connections, of one client address (ADR 0007). A value of 0 turns this limit off. See "The Client Address" below. |
-| `MAX_LISTENER_CONNECTS_PER_CLIENT_PER_SEC` | `10` | The highest count of new `/events` and `/display/events` streams, and new Socket.IO connections, of one client address in one second (ADR 0007). A value of 0 turns this limit off. See "The Client Address" below. |
+| `MAX_LISTENER_CONNECTS_PER_CLIENT_PER_SEC` | `10` | The highest count of new listener connections of one client address in one second (ADR 0007). These connections are `/events` streams, `/display/events` streams and Socket.IO connections. A value of 0 turns this limit off. See "The Client Address" below. |
 | `MAX_SOCKETIO_CONNECTIONS` | `20000` | The highest count of open Socket.IO connections of the full relay (ADR 0007). See "Subscribe With Socket.IO" above. |
 | `HEADER_READ_TIMEOUT_SECS` | `10` | The time the relay waits for the full header of a request, and for an idle keep-alive connection, before it closes the connection (ADR 0008). Must be 1 or more. See "Deployment" below. |
 | `BODY_READ_TIMEOUT_SECS` | `30` | The time a request body has to complete after its head arrives (ADR 0008). Must be 1 or more. See "Deployment" below. |
@@ -1120,11 +1123,12 @@ The default `TRUSTED_PROXIES` trusts loopback only, because the default
 `X-Real-IP $remote_addr` on every request, so a client cannot set it itself.
 
 A relay in a container sees a different TCP peer. With a Docker bridge
-network and a published port, the peer is the gateway of that network, for
-example `172.18.0.1`, not `127.0.0.1`. Add that gateway to
-`TRUSTED_PROXIES`, or add a CIDR range that holds it. If you do not, the
-relay uses the gateway as the client address of each listener, and the
-limit for each client becomes a limit for the full relay. Show the gateway
+network and a published port, the peer is the gateway of that network. An example gateway is `172.18.0.1`, not `127.0.0.1`. Add that gateway to
+`TRUSTED_PROXIES`, or add a CIDR range that holds it.
+
+If you do not, the
+relay uses the gateway as the client address of each listener. The limit for
+each client then becomes a limit for the full relay. Show the gateway
 with this command:
 
 ```bash
@@ -1215,7 +1219,7 @@ A route that reads a request body can answer `408` with the error code `request_
 
 Behind nginx with request buffering on, as in the example above, nginx holds a slow body. The relay then never sees it, so the broadcaster does not get this `408`.
 
-The relay can be exposed directly or behind any reverse proxy that preserves the service routes. MusicIndex currently deploys it behind nginx at `api.musicindex.org`; that deployment uses:
+The operator can expose the relay directly or behind a reverse proxy that preserves the service routes. MusicIndex currently deploys it behind nginx at `api.musicindex.org`. That deployment uses:
 
 - `/v1/liveitems` proxies to `127.0.0.1:8018`.
 - `/v1/liveitems/` proxies to `127.0.0.1:8018`.

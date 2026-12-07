@@ -73,8 +73,8 @@ dies, its stored token becomes invalid, and listeners must tune to a new event
 identifier. A reserved item survives a restart. See "Two classes of live item"
 below.
 
-HitIt therefore keeps its own registry of the events that it created, and
-reports a dead event to the operator instead of a silent replacement.
+HitIt keeps its own registry of the events that it created. It reports a dead
+event to the operator and does not silently replace it.
 
 ### Two classes of live item
 
@@ -317,19 +317,20 @@ follow-up work and its event registry already stores what a resume needs.
 ### Per-transport delay for live payloads
 
 `musicindex-live-publisher` holds each payload for a configured stream delay
-before it sends the payload here. The delay exists so a live listener's app
-flips the value block near the moment that listener hears the track change,
-after the encoder, the icecast queue, and the player buffer.
+before it sends the payload here. The delay accounts for the encoder, the
+icecast queue, and the player buffer. The listener's app changes the value
+block near the moment that listener hears the track change.
 
 That delay is a property of live delivery. It is not a property of the audio.
-Applying it before the payload reaches this service means every consumer
-receives the delayed version, including a snapshot read that a control surface
-uses to show what listeners receive.
+The publisher applies it before the payload reaches this service. Each consumer
+receives the delayed version. This includes a snapshot read that a control
+surface uses to show what listeners receive.
 
-The question for this repository: should the delay be applied here, on the
-socket.io emission only, instead of at the publisher? The publisher would then
-send on sight, this service would hold the socket.io emission for the target
-delay, and the HTTP snapshot would show the current truth without a delay.
+The question for this repository was whether to apply the delay here to the
+socket.io emission only, with no delay at the publisher. The
+publisher would then send on sight. This service would hold the socket.io
+emission for the target delay. The HTTP snapshot would show the current truth
+without a delay.
 
 Answer: ADR 0004 (Accepted 2026-10-06). The relay code now applies this
 timing:
