@@ -1,5 +1,8 @@
 # ADR 0005 Display Pairing: Phase Plan
 
+> Archived on 2026-12-06. The work of ADR 0005 is complete. Read this file for research only.
+
+
 Status: Ready 2026-10-06. This plan does not make rules. ADR 0005 owns
 them. The operator accepted ADR 0005 on 2026-10-06.
 
@@ -42,4 +45,4 @@ A relay before this task refuses the new keys. Roll back the publisher of ADR
 
 ## Review
 
-[ADR 0005 review checklist](../reviews/adr-0005-review-checklist.md).
+[ADR 0005 review checklist](../../reviews/adr-0005-review-checklist.md).

@@ -1,5 +1,8 @@
 # ADR 0007 Listener Limits: Phase Plan
 
+> Archived on 2026-12-06. The work of ADR 0007 is complete. Read this file for research only.
+
+
 Status: Done 2026-10-18. The packets and the deployment checks pass. This plan does not make rules. ADR 0007 owns them.
 
 ## Goal
@@ -82,4 +85,4 @@ from a sleep (AGENTS.md §7).
 Revert the commit. No stored data depends on it.
 
 The review uses the
-[ADR 0007 review checklist](../reviews/adr-0007-review-checklist.md).
+[ADR 0007 review checklist](../../reviews/adr-0007-review-checklist.md).

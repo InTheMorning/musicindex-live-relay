@@ -1,5 +1,8 @@
 # Display Publication Date Task 001: The `pubDate` Key
 
+> Archived on 2026-12-06. The work of ADR 0013 is complete. Read this file for research only.
+
+
 Status: Implemented - 2026-11-26.
 
 Every criterion is mechanical. The deployment order is a gate of the review
@@ -22,7 +25,7 @@ calendar day. The relay passes it through without a change (ADR 0013).
 ## Files To Inspect
 
 - `docs/adr/0013-display-track-optional-keys.md`
-- `docs/tasks/display-play-id-task-001-play-id-key.md`
+- `docs/archive/tasks/display-play-id-task-001-play-id-key.md`
 - `src/lib.rs`: `validate_display`, `is_text_of_length`, `MAX_PLAY_ID_CHARS`,
   and each use of the crate `time`
 - `tests/api.rs`: each test that has `play_id` or `playId` in its name or
@@ -128,7 +131,7 @@ Implement only this task. Do not redesign the architecture.
 Read:
 - AGENTS.md
 - docs/adr/0013-display-track-optional-keys.md
-- docs/tasks/display-pub-date-task-001-pub-date-key.md
+- docs/archive/tasks/display-pub-date-task-001-pub-date-key.md
 - the files of §Files To Inspect of the packet
 
 Goal:

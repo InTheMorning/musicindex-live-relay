@@ -1,5 +1,8 @@
 # Read Timeouts Task 002: The Body Deadline
 
+> Archived on 2026-12-06. The work of ADR 0008 is complete. Read this file for research only.
+
+
 Status: Implemented - 2026-10-21. It needs task 001.
 
 Every criterion is mechanical.
@@ -15,7 +18,7 @@ not extend the deadline. A request that reads no body is not affected
 ## Files To Inspect
 
 - `docs/adr/0008-connection-read-timeouts.md`
-- `docs/plans/adr-0008-read-timeouts-phase-plan.md`
+- `docs/archive/plans/adr-0008-read-timeouts-phase-plan.md`
 - `src/lib.rs`: `AppConfig`, `app`, `ApiError`, `limit_socketio_handshake_rate`
   (a middleware example), `publish_metadata`, `publish_display`,
   `upload_artwork`, `reserve_event`
@@ -151,8 +154,8 @@ Implement only this task. Do not redesign the architecture.
 Read:
 - AGENTS.md
 - docs/adr/0008-connection-read-timeouts.md
-- docs/plans/adr-0008-read-timeouts-phase-plan.md
-- docs/tasks/read-timeouts-task-002-body-deadline.md
+- docs/archive/plans/adr-0008-read-timeouts-phase-plan.md
+- docs/archive/tasks/read-timeouts-task-002-body-deadline.md
 - src/lib.rs (the items in §Files To Inspect), src/server.rs, tests/server.rs, tests/api.rs, README.md, docs/interoperability.md
 
 Goal:

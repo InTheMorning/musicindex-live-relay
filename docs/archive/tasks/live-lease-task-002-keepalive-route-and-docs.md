@@ -1,5 +1,8 @@
 # Live Lease Task 002: Keepalive Route And Documents
 
+> Archived on 2026-12-06. The work of ADR 0002 is complete. Read this file for research only.
+
+
 Status: Implemented - 2026-09-27. The review changed the lock order in
 `expire_leases` and `keepalive`. The commit message gives the reason.
 
@@ -15,7 +18,7 @@ Add `POST /v1/liveitems/{event_id}/keepalive`. Add the lease fields to
 ## Files To Inspect
 
 - `docs/adr/0002-live-lease.md` (§The Keepalive Route and §Wire Changes)
-- `docs/tasks/live-lease-task-001-lease-state-and-expiry.md`
+- `docs/archive/tasks/live-lease-task-001-lease-state-and-expiry.md`
 - `src/lib.rs` (the router, `bearer_token`, `token_matches`,
   `try_acquire_publish_slot`, `latest_metadata`, `LatestMetadataResponse`)
 - `tests/api.rs`
@@ -104,7 +107,7 @@ Implement only this task. Do not redesign the architecture.
 
 Read:
 - docs/adr/0002-live-lease.md
-- docs/tasks/live-lease-task-002-keepalive-route-and-docs.md
+- docs/archive/tasks/live-lease-task-002-keepalive-route-and-docs.md
 - src/lib.rs
 - tests/api.rs
 - README.md

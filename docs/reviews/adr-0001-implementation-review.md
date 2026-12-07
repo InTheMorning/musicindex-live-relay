@@ -8,9 +8,9 @@ This review is the named artifact for the `Implemented` status of ADR 0001.
 ## Reviewed Artifacts
 
 - `docs/adr/0001-reserved-live-items.md`
-- `docs/plans/adr-0001-reserved-live-items-phase-plan.md`
-- `docs/tasks/reserved-live-items-task-001-event-store-boundary.md` to
-  `docs/tasks/reserved-live-items-task-005-guards-and-review.md`, with the
+- `docs/archive/plans/adr-0001-reserved-live-items-phase-plan.md`
+- `docs/archive/tasks/reserved-live-items-task-001-event-store-boundary.md` to
+  `docs/archive/tasks/reserved-live-items-task-005-guards-and-review.md`, with the
   §Review Result of tasks 001 to 004
 - `docs/interoperability.md`
 - `README.md`

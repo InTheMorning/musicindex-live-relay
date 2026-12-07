@@ -14,13 +14,13 @@ deployment check found the cause: in a container the peer is the bridge
 gateway, and the gateway changes when the network is made again. The
 amendment adds to the address rule and reverses no decision. The
 implementation is
-`docs/tasks/listener-limits-task-003-trusted-ranges-and-warning.md`, done on
+`docs/archive/tasks/listener-limits-task-003-trusted-ranges-and-warning.md`, done on
 2026-10-18.
 
 Accepted 2026-10-18 by the operator. The operator confirmed the defaults 50,
 10 and 20000, and the scope that includes SSE. `docs/interoperability.md`
 records the limits. The plan is
-`docs/plans/adr-0007-listener-limits-phase-plan.md`.
+`docs/archive/plans/adr-0007-listener-limits-phase-plan.md`.
 
 Proposed 2026-10-18.
 

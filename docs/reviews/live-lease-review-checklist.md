@@ -7,9 +7,9 @@ Use this checklist after each live lease task packet lands.
 Reviewed work:
 
 - `docs/adr/0002-live-lease.md`
-- `docs/plans/adr-0002-live-lease-phase-plan.md`
-- `docs/tasks/live-lease-task-001-lease-state-and-expiry.md`
-- `docs/tasks/live-lease-task-002-keepalive-route-and-docs.md`
+- `docs/archive/plans/adr-0002-live-lease-phase-plan.md`
+- `docs/archive/tasks/live-lease-task-001-lease-state-and-expiry.md`
+- `docs/archive/tasks/live-lease-task-002-keepalive-route-and-docs.md`
 - The implementation diff for each packet
 
 ## Required Checks

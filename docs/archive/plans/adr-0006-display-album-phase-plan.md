@@ -1,5 +1,8 @@
 # ADR 0006 Display Album: Phase Plan
 
+> Archived on 2026-12-06. The work of ADR 0006 is complete. Read this file for research only.
+
+
 Status: Ready 2026-10-06. This plan does not make rules. ADR 0006 owns them.
 
 ## Goal
@@ -38,4 +41,4 @@ Revert the commit. A publisher that sends `album` then gets
 first.
 
 The review uses the
-[ADR 0006 review checklist](../reviews/adr-0006-review-checklist.md).
+[ADR 0006 review checklist](../../reviews/adr-0006-review-checklist.md).

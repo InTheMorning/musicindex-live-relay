@@ -1,5 +1,8 @@
 # Display Album Task 001: The Album Key
 
+> Archived on 2026-12-06. The work of ADR 0006 is complete. Read this file for research only.
+
+
 Status: Implemented - 2026-10-06.
 
 Every criterion is mechanical.
@@ -86,7 +89,7 @@ Implement only this task. Do not redesign the architecture.
 Read:
 - docs/archive/adr/0006-display-album.md
 - docs/archive/adr/0005-display-song-line-and-value.md
-- docs/tasks/display-album-task-001-album-key.md
+- docs/archive/tasks/display-album-task-001-album-key.md
 - src/lib.rs
 - tests/api.rs
 - README.md, docs/interoperability.md

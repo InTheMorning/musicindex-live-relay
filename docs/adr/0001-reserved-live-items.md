@@ -192,6 +192,6 @@ Negative and risks:
 ## References
 
 - `docs/interoperability.md`
-- `docs/plans/adr-0001-reserved-live-items-phase-plan.md`
+- `docs/archive/plans/adr-0001-reserved-live-items-phase-plan.md`
 - `v4vmm`: `docs/adr/0059-broadcast-control-surface.md`
 - `musicindex-live-publisher`: `docs/architecture/broadcast-chain-boundaries.md`

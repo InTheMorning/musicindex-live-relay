@@ -1,12 +1,15 @@
 # Display Funding Task 001: The `funding` Key
 
+> Archived on 2026-12-06. The work of ADR 0013 is complete. Read this file for research only.
+
+
 Status: Implemented - 2026-11-26.
 
 Every criterion is mechanical. The deployment order is a gate of the review
 checklist, not of this packet.
 
 This packet can run in one change with
-`docs/tasks/display-pub-date-task-001-pub-date-key.md`. One agent then does
+`docs/archive/tasks/display-pub-date-task-001-pub-date-key.md`. One agent then does
 the two packets, the `pubDate` packet first.
 
 ## Goal
@@ -151,7 +154,7 @@ Implement only this task. Do not redesign the architecture.
 Read:
 - AGENTS.md
 - docs/adr/0013-display-track-optional-keys.md
-- docs/tasks/display-funding-task-001-funding-key.md
+- docs/archive/tasks/display-funding-task-001-funding-key.md
 - the files of §Files To Inspect of the packet
 
 Goal:

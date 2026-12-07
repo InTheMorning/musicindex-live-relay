@@ -1,5 +1,8 @@
 # Reserved Live Items Task 001: Event Store Boundary
 
+> Archived on 2026-12-06. The work of ADR 0001 is complete. Read this file for research only.
+
+
 Status: Implemented - 2026-10-04. See §Review Result.
 
 Every criterion in this packet is mechanical. This service has no user
@@ -13,7 +16,7 @@ current live item read and write through it. No behavior change.
 ## Files To Inspect
 
 - `docs/adr/0001-reserved-live-items.md`
-- `docs/plans/adr-0001-reserved-live-items-phase-plan.md`
+- `docs/archive/plans/adr-0001-reserved-live-items-phase-plan.md`
 - `src/lib.rs` (`RelayState`, `LiveEventState`, `create_event`, the reaper)
 - `tests/api.rs`
 

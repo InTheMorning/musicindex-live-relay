@@ -1,5 +1,8 @@
 # Reserved Live Items Task 005: Guards, Runbook, And Review
 
+> Archived on 2026-12-06. The work of ADR 0001 is complete. Read this file for research only.
+
+
 Status: Implemented - 2026-10-04. The review is
 `docs/reviews/adr-0001-implementation-review.md`. Gate task. Do last.
 
@@ -14,7 +17,7 @@ review, and reconcile the statuses.
 ## Files To Inspect
 
 - `docs/adr/0001-reserved-live-items.md`
-- `docs/plans/adr-0001-reserved-live-items-phase-plan.md`
+- `docs/archive/plans/adr-0001-reserved-live-items-phase-plan.md`
 - `docs/interoperability.md`
 - All four earlier task packets
 - `tests/api.rs`
@@ -26,7 +29,7 @@ review, and reconcile the statuses.
 - `docs/runbooks/reserved-live-items.md` (new)
 - `docs/reviews/adr-0001-implementation-review.md` (new)
 - `docs/adr/0001-reserved-live-items.md` (status only)
-- `docs/plans/adr-0001-reserved-live-items-phase-plan.md` (status only)
+- `docs/archive/plans/adr-0001-reserved-live-items-phase-plan.md` (status only)
 - `docs/README.md`
 - `docs/interoperability.md`
 
@@ -145,7 +148,7 @@ Implement only this task. Do not redesign the architecture. Add no behavior.
 
 Read:
 - `docs/adr/0001-reserved-live-items.md`
-- `docs/plans/adr-0001-reserved-live-items-phase-plan.md`
+- `docs/archive/plans/adr-0001-reserved-live-items-phase-plan.md`
 - `docs/interoperability.md`, `tests/api.rs`
 
 Goal:

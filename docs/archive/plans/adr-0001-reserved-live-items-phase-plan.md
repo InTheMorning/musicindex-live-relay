@@ -1,5 +1,8 @@
 # ADR 0001 Reserved Live Items Phase Plan
 
+> Archived on 2026-12-06. The work of ADR 0001 is complete. Read this file for research only.
+
+
 ## Status
 
 Implemented - 2026-10-04.

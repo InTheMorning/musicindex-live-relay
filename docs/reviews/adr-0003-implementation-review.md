@@ -7,9 +7,9 @@ Pass - 2026-10-06. Each invariant of ADR 0003 has a test. No gate is open. This 
 ## Reviewed Artifacts
 
 - `docs/adr/0003-display-state-and-artwork.md`
-- `docs/plans/adr-0003-display-state-phase-plan.md`
-- `docs/tasks/display-state-task-001-state-and-routes.md` with the §Review Result
-- `docs/tasks/display-state-task-002-artwork-store.md` with the §Review Result
+- `docs/archive/plans/adr-0003-display-state-phase-plan.md`
+- `docs/archive/tasks/display-state-task-001-state-and-routes.md` with the §Review Result
+- `docs/archive/tasks/display-state-task-002-artwork-store.md` with the §Review Result
 - `docs/interoperability.md` §The display state and the images are in memory only
 - `README.md` §Display State and all subsections
 - `src/lib.rs`: `DisplayInner`, `LiveEventState.display`, `publish_display`, `display_state`, `display_events`, `upload_artwork`, `artwork`, `subscribe_display`, `clear_display_after_lease`, `expire_leases`

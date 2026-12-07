@@ -1,5 +1,8 @@
 # Display Play Identifier Task 001: The `playId` Key
 
+> Archived on 2026-12-06. The work of ADR 0013 is complete. Read this file for research only.
+
+
 Status: Implemented - 2026-11-26.
 
 Every criterion is mechanical. The deployment order is a gate of the review
@@ -23,7 +26,7 @@ A track of a display state can have the optional key `playId`: a string of
 
 - `docs/archive/adr/0012-display-play-id.md`
 - `docs/archive/adr/0006-display-album.md`
-- `docs/tasks/display-album-task-001-album-key.md`
+- `docs/archive/tasks/display-album-task-001-album-key.md`
 - `src/lib.rs`: `validate_display`, `is_text_of_length`, `MAX_ALBUM_CHARS`,
   `MAX_VALUE_GUID_CHARS`
 - `tests/api.rs`: each test that has `album` in its name or its body
@@ -111,7 +114,7 @@ Implement only this task. Do not redesign the architecture.
 Read:
 - AGENTS.md
 - docs/archive/adr/0012-display-play-id.md
-- docs/tasks/display-play-id-task-001-play-id-key.md
+- docs/archive/tasks/display-play-id-task-001-play-id-key.md
 - the files of §Files To Inspect of the packet
 
 Goal:

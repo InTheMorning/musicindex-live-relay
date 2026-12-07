@@ -1,5 +1,8 @@
 # Display State And Artwork Phase Plan
 
+> Archived on 2026-12-06. The work of ADR 0003 is complete. Read this file for research only.
+
+
 Date: 2026-10-04. This plan states no rule. ADR 0003 owns the rules here.
 
 ## Status
@@ -66,5 +69,5 @@ a revert needs no data step.
 
 ## Tasks
 
-- `docs/tasks/display-state-task-001-state-and-routes.md`
-- `docs/tasks/display-state-task-002-artwork-store.md`
+- `docs/archive/tasks/display-state-task-001-state-and-routes.md`
+- `docs/archive/tasks/display-state-task-002-artwork-store.md`

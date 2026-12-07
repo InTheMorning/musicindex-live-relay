@@ -1,5 +1,8 @@
 # ADR 0008 Read Timeouts: Phase Plan
 
+> Archived on 2026-12-06. The work of ADR 0008 is complete. Read this file for research only.
+
+
 Status: Done 2026-10-21. The packets and the deployment checks pass. This plan does not make rules. ADR 0008 owns them.
 
 ## Goal
@@ -113,4 +116,4 @@ Revert the commits. No stored data depends on them. A revert gives back
 `axum::serve`, with no timeouts.
 
 The review uses the
-[ADR 0008 review checklist](../reviews/adr-0008-review-checklist.md).
+[ADR 0008 review checklist](../../reviews/adr-0008-review-checklist.md).

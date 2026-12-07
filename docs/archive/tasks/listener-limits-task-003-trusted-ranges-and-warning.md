@@ -1,5 +1,8 @@
 # Listener Limits Task 003: Trusted Ranges And The Ignored-Header Warning
 
+> Archived on 2026-12-06. The work of ADR 0007 is complete. Read this file for research only.
+
+
 Status: Implemented - 2026-10-18. It needs tasks 001 and 002.
 
 Every criterion is mechanical.
@@ -119,7 +122,7 @@ Implement only this task. Do not redesign the architecture.
 
 Read:
 - docs/adr/0007-listener-connection-limits.md
-- docs/tasks/listener-limits-task-003-trusted-ranges-and-warning.md
+- docs/archive/tasks/listener-limits-task-003-trusted-ranges-and-warning.md
 - AGENTS.md
 - src/lib.rs, tests/api.rs, README.md
 

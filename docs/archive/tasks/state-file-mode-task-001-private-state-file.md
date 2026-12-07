@@ -1,5 +1,8 @@
 # State File Mode Task 001: The Private State File
 
+> Archived on 2026-12-06. The work of ADR 0009 is complete. Read this file for research only.
+
+
 Status: Implemented - 2026-10-21.
 
 Every criterion is mechanical, except the error path. §Acceptance Criteria
@@ -125,7 +128,7 @@ Implement only this task. Do not redesign the architecture.
 Read:
 - AGENTS.md
 - docs/adr/0009-state-file-mode.md
-- docs/tasks/state-file-mode-task-001-private-state-file.md
+- docs/archive/tasks/state-file-mode-task-001-private-state-file.md
 - src/store.rs, src/lib.rs (RelayState::try_new and the callers of SqliteEventStore::open), docs/runbooks/reserved-live-items.md, README.md
 
 Goal:

@@ -1,5 +1,8 @@
 # Image Retention Task 001: The Listener Images
 
+> Archived on 2026-12-06. The work of ADR 0011 is complete. Read this file for research only.
+
+
 Status: Implemented - 2026-11-25.
 
 Every criterion is mechanical.
@@ -165,7 +168,7 @@ Implement only this task. Do not redesign the architecture.
 Read:
 - AGENTS.md
 - docs/adr/0011-listener-timeline-image-retention.md
-- docs/tasks/image-retention-task-001-listener-images.md
+- docs/archive/tasks/image-retention-task-001-listener-images.md
 - the files of §Files To Inspect of the packet
 
 Goal:

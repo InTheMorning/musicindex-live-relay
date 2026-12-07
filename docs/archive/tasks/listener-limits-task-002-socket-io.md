@@ -1,5 +1,8 @@
 # Listener Limits Task 002: The Socket.IO Limits
 
+> Archived on 2026-12-06. The work of ADR 0007 is complete. Read this file for research only.
+
+
 Status: Implemented - 2026-10-18. It needs task 001.
 
 Every criterion is mechanical.
@@ -116,8 +119,8 @@ Implement only this task. Do not redesign the architecture.
 
 Read:
 - docs/adr/0007-listener-connection-limits.md
-- docs/plans/adr-0007-listener-limits-phase-plan.md
-- docs/tasks/listener-limits-task-002-socket-io.md
+- docs/archive/plans/adr-0007-listener-limits-phase-plan.md
+- docs/archive/tasks/listener-limits-task-002-socket-io.md
 - AGENTS.md
 - src/lib.rs, tests/api.rs, README.md
 

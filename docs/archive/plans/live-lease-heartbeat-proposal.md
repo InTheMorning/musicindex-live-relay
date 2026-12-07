@@ -1,5 +1,8 @@
 # Proposal: A Live Event Is A Lease
 
+> Archived on 2026-12-06. The work of ADR 0002 is complete. Read this file for research only.
+
+
 Date: 2026-09-26. Status: proposal for an ADR in this repository. This plan
 states no rule. The operator decided the direction on 2026-09-26, in a
 discussion of `stophammer` ADR 0064.

@@ -1,5 +1,8 @@
 # Display Pairing Task 001: The Song Line And The Value Identity
 
+> Archived on 2026-12-06. The work of ADR 0005 is complete. Read this file for research only.
+
+
 Status: Implemented - 2026-10-06.
 
 Every criterion is mechanical.
@@ -93,7 +96,7 @@ Implement only this task. Do not redesign the architecture.
 Read:
 - docs/archive/adr/0005-display-song-line-and-value.md
 - docs/adr/0003-display-state-and-artwork.md
-- docs/tasks/display-pairing-task-001-song-line-and-value.md
+- docs/archive/tasks/display-pairing-task-001-song-line-and-value.md
 - src/lib.rs
 - tests/api.rs
 - README.md, docs/interoperability.md

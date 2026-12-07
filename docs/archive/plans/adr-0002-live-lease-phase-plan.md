@@ -1,5 +1,8 @@
 # ADR 0002 Live Lease Phase Plan
 
+> Archived on 2026-12-06. The work of ADR 0002 is complete. Read this file for research only.
+
+
 Date: 2026-09-27. This plan states no rule. ADR 0002 owns the rules here.
 
 ## Goal
@@ -84,6 +87,6 @@ stores data, so no rollback needs a data step. Revert task 002 before task 001.
 
 ## Tasks
 
-- `docs/tasks/live-lease-task-001-lease-state-and-expiry.md`
-- `docs/tasks/live-lease-task-002-keepalive-route-and-docs.md`
+- `docs/archive/tasks/live-lease-task-001-lease-state-and-expiry.md`
+- `docs/archive/tasks/live-lease-task-002-keepalive-route-and-docs.md`
 - `docs/reviews/live-lease-review-checklist.md`

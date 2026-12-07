@@ -1,5 +1,8 @@
 # Reserved Live Items Task 004: List And Delete Reserved Items
 
+> Archived on 2026-12-06. The work of ADR 0001 is complete. Read this file for research only.
+
+
 Status: Implemented - 2026-10-04. See §Review Result.
 
 Every criterion in this packet is mechanical. This service has no user

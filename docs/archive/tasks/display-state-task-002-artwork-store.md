@@ -1,5 +1,8 @@
 # Display State Task 002: The Artwork Store
 
+> Archived on 2026-12-06. The work of ADR 0003 is complete. Read this file for research only.
+
+
 Status: Implemented - 2026-10-04.
 
 Every criterion is mechanical.
@@ -13,7 +16,7 @@ hold. A client reads an image by its hash.
 ## Files To Inspect
 
 - `docs/adr/0003-display-state-and-artwork.md`
-- `docs/tasks/display-state-task-001-state-and-routes.md`
+- `docs/archive/tasks/display-state-task-001-state-and-routes.md`
 - `src/lib.rs` (the display state from task 001, `expire_leases`, the router)
 - `tests/api.rs`
 - `README.md` and `docs/interoperability.md`

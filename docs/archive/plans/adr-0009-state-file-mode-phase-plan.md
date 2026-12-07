@@ -1,5 +1,8 @@
 # ADR 0009 State File Mode: Phase Plan
 
+> Archived on 2026-12-06. The work of ADR 0009 is complete. Read this file for research only.
+
+
 Status: Done 2026-10-21. The packet and the deployment check pass. This plan does not make rules. ADR 0009 owns them.
 
 ## Goal
@@ -68,4 +71,4 @@ Revert the commit. The relay can open a state file with the mode `0600`
 after a revert, so no data changes are necessary.
 
 The review uses the
-[ADR 0009 review checklist](../reviews/adr-0009-review-checklist.md).
+[ADR 0009 review checklist](../../reviews/adr-0009-review-checklist.md).

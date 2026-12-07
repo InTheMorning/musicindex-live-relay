@@ -1,5 +1,8 @@
 # Read Timeouts Task 001: The Server Loop And The Header Timeout
 
+> Archived on 2026-12-06. The work of ADR 0008 is complete. Read this file for research only.
+
+
 Status: Implemented - 2026-10-21.
 
 Every criterion is mechanical.
@@ -16,7 +19,7 @@ WebSocket upgrades continue to operate, and the graceful shutdown stays
 ## Files To Inspect
 
 - `docs/adr/0008-connection-read-timeouts.md`
-- `docs/plans/adr-0008-read-timeouts-phase-plan.md`
+- `docs/archive/plans/adr-0008-read-timeouts-phase-plan.md`
 - `src/main.rs`
 - `src/lib.rs`: `AppConfig`, `AppConfig::from_env`, `AppConfig::for_tests`,
   `parse_lease_secs`, `ConfigError`, `app`, `connect_info_peer_addr`, the
@@ -165,8 +168,8 @@ Implement only this task. Do not redesign the architecture.
 Read:
 - AGENTS.md
 - docs/adr/0008-connection-read-timeouts.md
-- docs/plans/adr-0008-read-timeouts-phase-plan.md
-- docs/tasks/read-timeouts-task-001-server-loop-and-header-timeout.md
+- docs/archive/plans/adr-0008-read-timeouts-phase-plan.md
+- docs/archive/tasks/read-timeouts-task-001-server-loop-and-header-timeout.md
 - src/main.rs, src/lib.rs (the items in §Files To Inspect), tests/startup.rs, tests/api.rs (event creation and SSE helpers), README.md
 - the hyper 1.9.0 and axum 0.8.9 sources named in §Files To Inspect
 

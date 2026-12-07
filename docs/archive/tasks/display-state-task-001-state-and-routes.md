@@ -1,5 +1,8 @@
 # Display State Task 001: The Display State And Its Routes
 
+> Archived on 2026-12-06. The work of ADR 0003 is complete. Read this file for research only.
+
+
 Status: Implemented - 2026-10-04.
 
 Every criterion is mechanical.

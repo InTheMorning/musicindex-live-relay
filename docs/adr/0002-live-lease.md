@@ -11,7 +11,7 @@ Accepted 2026-09-27.
 
 Proposed 2026-09-27. The operator accepted it on the same day.
 
-This ADR comes from `docs/plans/live-lease-heartbeat-proposal.md`. It answers
+This ADR comes from `docs/archive/plans/live-lease-heartbeat-proposal.md`. It answers
 the five open questions in that proposal.
 
 ## Context
@@ -179,8 +179,8 @@ Negative and risks:
 
 ## References
 
-- `docs/plans/live-lease-heartbeat-proposal.md`
-- `docs/plans/adr-0002-live-lease-phase-plan.md`
+- `docs/archive/plans/live-lease-heartbeat-proposal.md`
+- `docs/archive/plans/adr-0002-live-lease-phase-plan.md`
 - `docs/adr/0001-reserved-live-items.md`
 - `docs/interoperability.md`
 - `musicindex-live-publisher`: `docs/adr/0005-producer-liveness-and-dead-block.md`

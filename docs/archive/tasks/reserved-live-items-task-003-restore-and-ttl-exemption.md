@@ -1,5 +1,8 @@
 # Reserved Live Items Task 003: Restore On Startup And TTL Exemption
 
+> Archived on 2026-12-06. The work of ADR 0001 is complete. Read this file for research only.
+
+
 Status: Implemented - 2026-10-04. See §Review Result.
 exists: without it a reserved item still dies with the process or the reaper.
 
