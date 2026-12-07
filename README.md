@@ -27,6 +27,7 @@ By default the relay binds to `127.0.0.1:8018`. It serves these routes at whatev
 | `POST` | `/v1/liveitems/reserved` | Operator | Admin token | Reserves a live item (ADR 0001). | Reserve Live Item |
 | `GET` | `/v1/liveitems/reserved` | Operator | Admin token | Lists the reserved items (ADR 0001). | List Reserved Items |
 | `DELETE` | `/v1/liveitems/reserved/{event_id}` | Operator | Admin token | Deletes one reserved item (ADR 0001). | Delete Reserved Item |
+| `GET` | `/v1/liveitems/{event_id}` | Listener | None | Gives the discovery document of the `musicindex` live value (ADR 0015). | The `musicindex` Live Value |
 | `POST` | `/v1/liveitems/{event_id}/metadata` | Broadcaster | Broadcaster token | Publishes the live value. | Publish Metadata |
 | `POST` | `/v1/liveitems/{event_id}/keepalive` | Broadcaster | Broadcaster token | Extends the lease (ADR 0002). | Keep The Event Alive |
 | `GET` | `/v1/liveitems/{event_id}/metadata` | Listener | None | Reads the latest live value on the instant timeline. | Read Latest Metadata |
@@ -115,9 +116,12 @@ Response:
   "metadata_url": "/v1/liveitems/<event_id>/metadata",
   "remote_value_url": "/v1/liveitems/<event_id>/remoteValue",
   "events_url": "/v1/liveitems/<event_id>/events",
-  "socket_io_url": "/event?event_id=<event_id>"
+  "socket_io_url": "/event?event_id=<event_id>",
+  "live_item_url": "/v1/liveitems/<event_id>"
 }
 ```
+
+`live_item_url` is the path of the `musicindex` live value (ADR 0015). See "The `musicindex` Live Value" below.
 
 The broadcaster token is returned only once. The service stores only a SHA-256 hash of the token and validates it with constant-time comparison.
 
@@ -155,6 +159,7 @@ Response, with status `201 Created`:
   "remote_value_url": "/v1/liveitems/<event_id>/remoteValue",
   "events_url": "/v1/liveitems/<event_id>/events",
   "socket_io_url": "/event?event_id=<event_id>",
+  "live_item_url": "/v1/liveitems/<event_id>",
   "label": "weekly show"
 }
 ```
@@ -962,6 +967,56 @@ The direct SSE URL form is also possible:
 
 The Socket.IO form is preferred for app compatibility. The SSE form remains
 available for clients that deliberately choose the simpler one-way transport.
+
+### The `musicindex` Live Value
+
+Studio ADR 0323 gives a live item two `podcast:liveValue` tags. The
+`socket.io` tag is first, and the `musicindex` tag is second. ADR 0015 owns
+the `musicindex` value:
+
+```xml
+<podcast:liveValue
+    uri="https://api.musicindex.org/event?event_id=<event_id>"
+    protocol="socket.io" />
+<podcast:liveValue
+    uri="https://api.musicindex.org/v1/liveitems/<event_id>"
+    protocol="musicindex" />
+```
+
+The two tags use the same event id. A Podcasting 2.0 app reads the first tag
+and gets Socket.IO. An app that knows `musicindex` reads the second tag.
+
+```http
+GET /v1/liveitems/{event_id}
+```
+
+Gives `200` and the discovery document of the event. The route needs no
+credential.
+
+```json
+{
+  "protocol": "musicindex",
+  "version": 1,
+  "event_id": "<event_id>",
+  "metadata_url": "/v1/liveitems/<event_id>/metadata",
+  "remote_value_url": "/v1/liveitems/<event_id>/remoteValue",
+  "events_url": "/v1/liveitems/<event_id>/events",
+  "socket_io_url": "/event?event_id=<event_id>",
+  "display_url": "/v1/liveitems/<event_id>/display",
+  "display_events_url": "/v1/liveitems/<event_id>/display/events"
+}
+```
+
+- Each URL is relative. Resolve it against the URL of the document.
+- `display_url` and `display_events_url` are present only for a reserved
+  event.
+- The document holds no live value. Read the live value from the routes
+  that it names. `socket_io_url` and `remote_value_url` follow the listener
+  timeline. `events_url` and `metadata_url` follow the instant timeline. See
+  "The Listener Timeline" above.
+- A new field keeps `version` at `1`. Ignore a field that you do not know.
+- An unknown event gives `404` with the error code `event_not_found`. Then
+  use the static `podcast:value` of the live item.
 
 ### `remoteValue` Payload
 

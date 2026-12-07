@@ -62,6 +62,10 @@ work is open. It does not give the status of each ADR again.
 - An event keeps each image that its present listener value or a pending
   listener update names, for the payload image of publisher ADR 0034 (ADR
   0011). `MAX_EVENT_IMAGES` (default 8) is the limit for each event.
+- A live item has a `musicindex` live value (ADR 0015).
+  `GET /v1/liveitems/{event_id}` gives a discovery document with the URLs
+  of the listener routes. The create response gives its path in
+  `live_item_url`.
 - Socket.IO has a delayed listener timeline (ADR 0004).
   - The broadcaster sends the delay of a publish in the
     `Listener-Delay-Secs` header.
@@ -112,6 +116,8 @@ work is open. It does not give the status of each ADR again.
 - The release workflow of ADR 0010 has not run. The Docker build and the
   Arch job are open checks until the first tag.
 - HitIt has no packet yet to reserve an event from the app.
+- ADR 0015 waits for the operator acceptance. The code is in place, so
+  the other repositories can use the form of Studio ADR 0323.
 - The broadcaster identity model is open. The options are in
   `docs/research/broadcaster-identity-options.md`. It needs an ADR before the
   relay accepts other broadcasters.

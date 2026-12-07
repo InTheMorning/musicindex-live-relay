@@ -783,6 +783,7 @@ impl RelayState {
             remote_value_url: format!("/v1/liveitems/{event_id}/remoteValue"),
             events_url: format!("/v1/liveitems/{event_id}/events"),
             socket_io_url: format!("/event?event_id={event_id}"),
+            live_item_url: format!("/v1/liveitems/{event_id}"),
         })
     }
 
@@ -857,6 +858,7 @@ impl RelayState {
             remote_value_url: format!("/v1/liveitems/{event_id}/remoteValue"),
             events_url: format!("/v1/liveitems/{event_id}/events"),
             socket_io_url: format!("/event?event_id={event_id}"),
+            live_item_url: format!("/v1/liveitems/{event_id}"),
             label,
         })
     }
@@ -1111,6 +1113,32 @@ impl RelayState {
     pub async fn listener_value(&self, event_id: &str) -> Result<Value, ApiError> {
         let event = self.get_event(event_id).await?;
         Ok(event.inner.read().await.listener_value.clone())
+    }
+
+    /// Returns the discovery document of a live item (ADR 0015).
+    ///
+    /// It is the response at the `uri` of the `musicindex` live value. The
+    /// display URLs are present only for a reserved event, because the
+    /// display routes serve only a reserved event (ADR 0003).
+    ///
+    /// # Errors
+    ///
+    /// Returns `404 event_not_found`.
+    pub async fn live_item(&self, event_id: &str) -> Result<LiveItemResponse, ApiError> {
+        let (stored, _) = self.get_entry(event_id).await?;
+        let reserved = stored.class == EventClass::Reserved;
+        Ok(LiveItemResponse {
+            protocol: LIVE_ITEM_PROTOCOL.to_owned(),
+            version: LIVE_ITEM_VERSION,
+            metadata_url: format!("/v1/liveitems/{event_id}/metadata"),
+            remote_value_url: format!("/v1/liveitems/{event_id}/remoteValue"),
+            events_url: format!("/v1/liveitems/{event_id}/events"),
+            socket_io_url: format!("/event?event_id={event_id}"),
+            display_url: reserved.then(|| format!("/v1/liveitems/{event_id}/display")),
+            display_events_url: reserved
+                .then(|| format!("/v1/liveitems/{event_id}/display/events")),
+            event_id: stored.event_id,
+        })
     }
 
     pub async fn latest_metadata(
@@ -2862,6 +2890,37 @@ pub struct CreateEventResponse {
     pub remote_value_url: String,
     pub events_url: String,
     pub socket_io_url: String,
+    /// The `uri` of the `musicindex` live value (ADR 0015).
+    pub live_item_url: String,
+}
+
+/// The protocol name of the `musicindex` live value (ADR 0015).
+pub const LIVE_ITEM_PROTOCOL: &str = "musicindex";
+
+/// The version of the discovery document (ADR 0015 R-MI-3).
+pub const LIVE_ITEM_VERSION: u32 = 1;
+
+/// The response of `GET /v1/liveitems/{event_id}`: the discovery document
+/// at the `uri` of the `musicindex` live value (ADR 0015).
+///
+/// Each URL is a relative reference. A client resolves it against the URL
+/// of this document. The field names are a public contract (ADR 0014
+/// R-WIRE-3).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LiveItemResponse {
+    pub protocol: String,
+    pub version: u32,
+    pub event_id: String,
+    pub metadata_url: String,
+    pub remote_value_url: String,
+    pub events_url: String,
+    pub socket_io_url: String,
+    /// Present only for a reserved event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_url: Option<String>,
+    /// Present only for a reserved event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_events_url: Option<String>,
 }
 
 /// The response of `POST /v1/liveitems/reserved`.
@@ -2876,6 +2935,8 @@ pub struct ReserveEventResponse {
     pub remote_value_url: String,
     pub events_url: String,
     pub socket_io_url: String,
+    /// The `uri` of the `musicindex` live value (ADR 0015).
+    pub live_item_url: String,
     /// The operator name. It is absent when the request holds no label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -3184,6 +3245,10 @@ pub fn app(state: RelayState) -> Router {
                 .route_layer(RequestBodyLimitLayer::new(RESERVE_BODY_LIMIT_BYTES)),
         )
         .route("/v1/liveitems/reserved/{event_id}", delete(delete_reserved))
+        // A static segment such as `reserved`, `health` or `info` takes
+        // priority over this route. An event id has 22 characters, so it
+        // never equals one of them.
+        .route("/v1/liveitems/{event_id}", get(live_item))
         .route(
             "/v1/liveitems/{event_id}/metadata",
             get(latest_metadata)
@@ -3390,6 +3455,15 @@ async fn publish_metadata(
             .publish_metadata(&event_id, token, listener_delay_secs, body)
             .await?,
     ))
+}
+
+/// Handles `GET /v1/liveitems/{event_id}`, the `uri` of the `musicindex`
+/// live value (ADR 0015).
+async fn live_item(
+    AxumState(state): AxumState<RelayState>,
+    Path(event_id): Path<String>,
+) -> Result<Json<LiveItemResponse>, ApiError> {
+    Ok(Json(state.live_item(&event_id).await?))
 }
 
 async fn latest_metadata(

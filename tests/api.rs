@@ -61,6 +61,11 @@ async fn create_event(router: axum::Router) -> CreateEventResponse {
     let created: CreateEventResponse = read_json(response).await;
     assert!(created.socket_io_url.starts_with("/event?event_id="));
     assert!(created.remote_value_url.ends_with("/remoteValue"));
+    assert_eq!(
+        created.live_item_url,
+        format!("/v1/liveitems/{}", created.event_id),
+        "ADR 0015 R-MI-4: the create response gives `live_item_url`."
+    );
     created
 }
 
@@ -1686,6 +1691,7 @@ mod reserved {
                 "event_id",
                 "events_url",
                 "label",
+                "live_item_url",
                 "metadata_url",
                 "remote_value_url",
                 "socket_io_url",
@@ -2959,6 +2965,7 @@ mod reserved {
                     "broadcaster_token",
                     "event_id",
                     "events_url",
+                    "live_item_url",
                     "metadata_url",
                     "remote_value_url",
                     "socket_io_url",
@@ -5762,6 +5769,31 @@ mod reserved {
             }
         }
     }
+
+    /// ADR 0015 R-MI-2: the discovery document of a reserved item also names
+    /// the two display routes.
+    #[tokio::test]
+    async fn live_item_of_a_reserved_event_names_the_display_routes() {
+        const FIX: &str = "ADR 0015 R-MI-2: the discovery document of a reserved event has \
+                           `display_url` and `display_events_url`. Keep the class check in \
+                           `RelayState::live_item`.";
+        let (router, _dir, _path) = reserved_app();
+        let reserved = reserve_ok(router.clone(), None).await;
+        let response = get(router, format!("/v1/liveitems/{}", reserved.event_id)).await;
+        assert_eq!(response.status(), StatusCode::OK, "{FIX}");
+        let body: Value = read_json(response).await;
+        let event_id = &reserved.event_id;
+        assert_eq!(
+            body["display_url"],
+            json!(format!("/v1/liveitems/{event_id}/display")),
+            "{FIX}"
+        );
+        assert_eq!(
+            body["display_events_url"],
+            json!(format!("/v1/liveitems/{event_id}/display/events")),
+            "{FIX}"
+        );
+    }
 }
 
 /// Tests for ADR 0007 task 001: the client address, and the listener-
@@ -6700,5 +6732,85 @@ mod socketio_limits {
         let accepted =
             poll_until_contains(router.clone(), peer, &real_query, &real_sid, "remoteValue").await;
         assert!(!has_disconnect_packet(&accepted));
+    }
+}
+
+/// Tests for ADR 0015: the discovery document at the `uri` of the
+/// `musicindex` live value.
+mod live_item_discovery {
+    use super::*;
+
+    const FIX: &str = "ADR 0015 R-MI-2: `GET /v1/liveitems/{event_id}` gives the discovery \
+                       document with the fields `protocol`, `version`, `event_id`, \
+                       `metadata_url`, `remote_value_url`, `events_url` and `socket_io_url`. \
+                       Keep the route in `app` and the fields of `LiveItemResponse`.";
+
+    async fn get(router: axum::Router, uri: &str) -> axum::response::Response {
+        router
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response")
+    }
+
+    #[tokio::test]
+    async fn live_item_gives_the_discovery_document() {
+        let router = test_app();
+        let created = create_event(router.clone()).await;
+        let event_id = &created.event_id;
+
+        let response = get(router.clone(), &format!("/v1/liveitems/{event_id}")).await;
+        assert_eq!(response.status(), StatusCode::OK, "{FIX}");
+        let body: Value = read_json(response).await;
+        assert_eq!(
+            body,
+            json!({
+                "protocol": "musicindex",
+                "version": 1,
+                "event_id": event_id,
+                "metadata_url": created.metadata_url,
+                "remote_value_url": created.remote_value_url,
+                "events_url": created.events_url,
+                "socket_io_url": created.socket_io_url,
+            }),
+            "{FIX} An ephemeral event has no display fields."
+        );
+
+        // Each URL resolves against the document URL to a route that serves
+        // this event.
+        let remote = get(router.clone(), &created.remote_value_url).await;
+        assert_eq!(remote.status(), StatusCode::OK, "{FIX}");
+        let events = get(router, &created.events_url).await;
+        assert_eq!(events.status(), StatusCode::OK, "{FIX}");
+    }
+
+    /// ADR 0014 R-WIRE-4 applies to the discovery document.
+    #[tokio::test]
+    async fn live_item_of_an_unknown_event_gives_404() {
+        let response = get(test_app(), "/v1/liveitems/missing").await;
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "ADR 0014 R-WIRE-4: an unknown event gives `404`. Keep the store check in \
+             `RelayState::live_item`."
+        );
+    }
+
+    /// The static routes keep their priority over the discovery route.
+    #[tokio::test]
+    async fn static_routes_keep_priority_over_the_discovery_route() {
+        let response = get(test_app(), "/v1/liveitems/info").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = read_json(response).await;
+        assert!(
+            body.get("protocol").is_none(),
+            "ADR 0015 R-MI-1: `/v1/liveitems/info` stays the build info route. Do not \
+             register `/v1/liveitems/{{event_id}}` before the static routes in a way that \
+             hides them."
+        );
     }
 }

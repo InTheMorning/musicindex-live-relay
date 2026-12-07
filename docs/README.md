@@ -52,6 +52,9 @@ station runs continuously.
   — Accepted. The body forms, the pass-through, the response contract, the
   `404` for an unknown event, the interoperability record and a bound for
   each resource
+- [ADR 0015: The `musicindex` live value](adr/0015-the-musicindex-live-value.md)
+  — Proposed. The `uri` `/v1/liveitems/{event_id}` gives a discovery
+  document with the URLs of the listener routes, for Studio ADR 0323
 
 ## Archived ADRs
 

@@ -50,8 +50,18 @@ without a change in that repository.
 ### The create response fields
 
 `POST /v1/liveitems` returns `event_id`, `broadcaster_token`, `metadata_url`,
-`remote_value_url`, `events_url`, and `socket_io_url`. HitIt stores these
-fields in its event registry, because this service cannot list them later.
+`remote_value_url`, `events_url`, `socket_io_url` and `live_item_url`. HitIt
+stores these fields in its event registry, because this service cannot list
+them later.
+
+### The `musicindex` live value
+
+A live item has a `socket.io` value and a `musicindex` value (Studio ADR
+0323). The `uri` of the `musicindex` value is
+`https://api.musicindex.org/v1/liveitems/{event_id}`. `GET` at that `uri`
+gives a discovery document with the URLs of the listener routes (ADR 0015).
+The publisher writes the `uri`, and musicindex-lib and the apps read it.
+Keep the field names of the document and its `version` stable.
 
 ### A `404` means a dead event
 
