@@ -485,6 +485,22 @@ The relay immediately emits the current `remoteValue` payload after a successful
 
 The Socket.IO server uses namespace `/event` and the standard Engine.IO request path `/socket.io`.
 
+A client without a Socket.IO library can use the Engine.IO polling transport. Put `event_id` in the query of the first request. The relay reads `event_id` from the request that starts the session:
+
+```sh
+curl -i 'https://api.musicindex.org/socket.io/?event_id=EVENT_ID&EIO=4&transport=polling'
+curl -i -X POST 'https://api.musicindex.org/socket.io/?event_id=EVENT_ID&EIO=4&transport=polling&sid=SID' --data-binary '40/event,'
+curl -i 'https://api.musicindex.org/socket.io/?event_id=EVENT_ID&EIO=4&transport=polling&sid=SID'
+```
+
+The first request gives the session identifier `sid`. The second request connects to the namespace `/event`. The third request reads the packets. Each `remoteValue` packet has this form:
+
+```text
+42/event,["remoteValue", { ...payload... }]
+```
+
+One response can hold more than one packet. The record separator `U+001E` separates the packets.
+
 Above the listener-connection limit of one client address, the relay
 refuses the connection (ADR 0007). It sends `{}` on `remoteValue`, then
 disconnects the client, as for an unknown event. See "The Client Address"

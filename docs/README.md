@@ -209,6 +209,3 @@ Packet for ADR 0012, the play identifier. ADR 0013 owns its rules.
 - [Broadcaster identity options](research/broadcaster-identity-options.md) —
   seven viable credential models with evidence from the cloned prior art, and
   the availability defect that makes a decision necessary
-- [Curiohoster liveValue Socket.IO examples](research/curiohoster-livevalue-socketio-examples.md)
-  — the client sequence, three examples from 2026-05-15, and a capture of the
-  model server on 2026-10-06

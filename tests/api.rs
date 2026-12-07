@@ -6210,8 +6210,7 @@ mod listener_limits {
 ///
 /// These tests drive Socket.IO through the raw Engine.IO polling
 /// transport with `tower::ServiceExt::oneshot`, following the wire
-/// sequence of `docs/research/curiohoster-livevalue-socketio-examples.md`
-/// §Source: a GET handshake, a POST connect (or disconnect), then a GET
+/// sequence of `README.md` §Subscribe With Socket.IO: a GET handshake, a POST connect (or disconnect), then a GET
 /// poll for the buffered packets.
 mod socketio_limits {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -6387,8 +6386,8 @@ mod socketio_limits {
     }
 
     /// The JSON payload of the first `remoteValue` event in a raw Engine.IO
-    /// packet stream (ADR 0004; the payload shape of
-    /// `docs/research/curiohoster-livevalue-socketio-examples.md`).
+    /// packet stream (ADR 0004; the packet form of `README.md`
+    /// §Subscribe With Socket.IO).
     fn remote_value_payload(packets: &str) -> Value {
         for packet in packets.split('\u{1e}') {
             if let Some(rest) = packet.strip_prefix("42/event,") {

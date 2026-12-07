@@ -15,8 +15,7 @@ seconds.
 
 - `docs/adr/0007-listener-connection-limits.md` (§Three Limits, §What A
   Client Gets At A Limit, §A Socket.IO Session With No Namespace)
-- `docs/research/curiohoster-livevalue-socketio-examples.md` (§Source: the
-  Engine.IO polling sequence)
+- `README.md` (§Subscribe With Socket.IO: the Engine.IO polling sequence)
 - `src/lib.rs`: the `SocketIo::builder()` call, `register_socket_namespaces`,
   `socket_event_id`, the client limiter of task 001
 - `tests/api.rs`
@@ -119,7 +118,6 @@ Read:
 - docs/adr/0007-listener-connection-limits.md
 - docs/plans/adr-0007-listener-limits-phase-plan.md
 - docs/tasks/listener-limits-task-002-socket-io.md
-- docs/research/curiohoster-livevalue-socketio-examples.md
 - AGENTS.md
 - src/lib.rs, tests/api.rs, README.md
 
