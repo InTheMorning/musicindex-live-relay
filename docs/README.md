@@ -49,7 +49,7 @@ station runs continuously.
   — Implemented. One record for the optional track keys `songLine`,
   `value`, `album`, `playId`, `pubDate` and `funding`
 - [ADR 0014: The wire contract and the resource bounds of the relay](adr/0014-wire-contract-and-resource-bounds.md)
-  — Proposed. The body forms, the pass-through, the response contract, the
+  — Accepted. The body forms, the pass-through, the response contract, the
   `404` for an unknown event, the interoperability record and a bound for
   each resource
 

@@ -2,9 +2,11 @@
 
 ## Status
 
-Proposed - 2026-12-06.
+Accepted - 2026-12-06.
 
-The operator chose on 2026-12-06 that one ADR owns the wire and resource
+Accepted 2026-12-06. The operator accepted this record as written.
+
+Proposed 2026-12-06. The operator chose on 2026-12-06 that one ADR owns the wire and resource
 rules of `AGENTS.md` that had no owner. The operator also chose on
 2026-12-06 that the relay runs in production. A change that breaks a
 client needs an ADR with a transition plan.

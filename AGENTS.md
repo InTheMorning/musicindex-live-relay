@@ -107,7 +107,6 @@ work is open. It does not give the status of each ADR again.
 
 ### Open Work
 
-- ADR 0014 waits for the operator to accept it.
 - ADR 0004 waits for the visual gate of
   `docs/reviews/adr-0004-implementation-review.md`: a Socket.IO app check.
 - The release workflow of ADR 0010 has not run. The Docker build and the
