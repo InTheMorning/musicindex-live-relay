@@ -2,7 +2,12 @@
 
 ## Status
 
-Proposed - 2026-12-07.
+Accepted - 2026-12-07.
+
+Accepted 2026-12-07 by the operator. The orchestrator session relayed the
+decision. The operator selected the second tag, not one Socket.IO tag that
+the apps examine to find a Music Index relay. The reason is that the second
+tag works for a relay on each host.
 
 Proposed 2026-12-07. The orchestrator session sent item 1 of Studio ADR
 0323 §Other Repositories to this repository: give the endpoint and the
@@ -13,7 +18,7 @@ serves it.
 The main session of this repository selected the form below. The operator
 did not receive it as a question. The code of this record is in the same
 commit, so that the other repositories can use the form. The operator
-accepts the record or changes it.
+then accepted the record.
 
 - Uses: ADR 0014 R-WIRE-3 and R-WIRE-4 for the fields and the `404`.
   ADR 0004 for the two timelines.

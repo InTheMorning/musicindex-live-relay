@@ -116,8 +116,6 @@ work is open. It does not give the status of each ADR again.
 - The release workflow of ADR 0010 has not run. The Docker build and the
   Arch job are open checks until the first tag.
 - HitIt has no packet yet to reserve an event from the app.
-- ADR 0015 waits for the operator acceptance. The code is in place, so
-  the other repositories can use the form of Studio ADR 0323.
 - The broadcaster identity model is open. The options are in
   `docs/research/broadcaster-identity-options.md`. It needs an ADR before the
   relay accepts other broadcasters.
