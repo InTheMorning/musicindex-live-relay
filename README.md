@@ -59,7 +59,7 @@ while it holds a snapshot and the time since `renewed_at` is less than
 `LEASE_SECS`.
 
 `LEASE_SECS` sets the lease duration. The default is 90 seconds. The value
-must be 10 seconds or more. The relay computes the keepalive interval as
+must be from 10 to 86400 seconds. The relay computes the keepalive interval as
 `LEASE_SECS / 3`, rounded down, and returns it to the broadcaster. The
 broadcaster does not select this interval.
 
@@ -1117,7 +1117,7 @@ The relay reads configuration from environment variables.
 | `EVENT_TTL_SECS` | `86400` | Time before inactive events expire. A reserved item does not expire. |
 | `MAX_CREATES_PER_SEC` | `50` | Global cap on `POST /v1/liveitems` per second. Returns 429 when exceeded. |
 | `MAX_PUBLISHES_PER_EVENT_PER_SEC` | `20` | Per-event cap on metadata publishes per second. Keepalives, display publishes and image uploads use the same cap. Returns 429 when exceeded. |
-| `LEASE_SECS` | `90` | Lease duration for an event. Must be 10 or more. See "The Lease" above. |
+| `LEASE_SECS` | `90` | Lease duration for an event. Must be from 10 to 86400. See "The Lease" above. |
 | `ADMIN_TOKEN` | not set | The operator credential for the reserve, list and delete routes of reserved items. Its minimum length is 16 bytes. When the operator does not set it, these routes answer `404` and the relay opens no state file. |
 | `STATE_FILE` | `/var/lib/musicindex-live-relay/reserved-items.sqlite3` | The SQLite file for reserved items. The relay opens it and restores the reserved items only when the operator sets `ADMIN_TOKEN`. The parent directory must exist and be writable. |
 | `MAX_RESERVED_ITEMS` | `100` | Maximum number of reserved items in the state file. |

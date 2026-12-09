@@ -66,6 +66,10 @@ const DEFAULT_MAX_PUBLISHES_PER_EVENT_PER_SEC: u32 = 20;
 const DEFAULT_MAX_CREATES_PER_SEC: u32 = 50;
 const DEFAULT_LEASE_SECS: u64 = 90;
 const MIN_LEASE_SECS: u64 = 10;
+/// The highest accepted value of `LEASE_SECS`, one day. A much larger value
+/// moves a lease expiry past the year 9999, and the timestamp format then
+/// panics (security audit R6).
+const MAX_LEASE_SECS: u64 = 86_400;
 /// The default of `HEADER_READ_TIMEOUT_SECS`, the time hyper waits for a
 /// request's full header, and for an idle keep-alive connection, before
 /// it closes the connection (ADR 0008 §Two Timeouts).
@@ -370,11 +374,11 @@ fn parse_max_event_images() -> Result<usize, ConfigError> {
 
 fn parse_lease_secs() -> Result<u64, ConfigError> {
     let secs = env_parse("LEASE_SECS", DEFAULT_LEASE_SECS)?;
-    if secs < MIN_LEASE_SECS {
+    if !(MIN_LEASE_SECS..=MAX_LEASE_SECS).contains(&secs) {
         return Err(ConfigError {
             key: "LEASE_SECS",
             value: secs.to_string(),
-            message: format!("must be {MIN_LEASE_SECS} or more"),
+            message: format!("must be from {MIN_LEASE_SECS} to {MAX_LEASE_SECS}"),
         });
     }
     Ok(secs)
@@ -4824,6 +4828,26 @@ mod tests {
         }
 
         let err = result.expect_err("a lease below the minimum is rejected");
+        assert!(err.to_string().contains("LEASE_SECS"));
+    }
+
+    #[test]
+    fn lease_secs_above_maximum_is_a_configuration_error() {
+        // SAFETY: `ENV_LOCK` is held for the whole body, so no other test
+        // races this mutation of the process environment.
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        unsafe {
+            std::env::set_var("LEASE_SECS", "253402300800");
+        }
+        let result = AppConfig::from_env();
+        // SAFETY: see above.
+        unsafe {
+            std::env::remove_var("LEASE_SECS");
+        }
+
+        let err = result.expect_err("a lease above the maximum is rejected");
         assert!(err.to_string().contains("LEASE_SECS"));
     }
 

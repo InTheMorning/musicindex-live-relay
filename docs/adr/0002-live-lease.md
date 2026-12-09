@@ -4,6 +4,9 @@
 
 Implemented - 2026-09-28.
 
+- Revised: 2026-12-09. `LEASE_SECS` has a maximum of 86400. A larger value
+  caused a panic in the timestamp format (security audit R6).
+
 Implemented 2026-09-28: live lease tasks 001 and 002 are merged. The review is
 `docs/reviews/live-lease-review-checklist.md`.
 
@@ -45,7 +48,7 @@ No client uses the relay in production. No transition period is necessary.
 - The event is on air while it has a snapshot and `now - renewed_at` is less
   than the lease duration.
 - `LEASE_SECS` sets the lease duration. The default is 90 seconds. The value
-  must be 10 or more.
+  must be from 10 to 86400.
 - The keepalive interval is `LEASE_SECS / 3`, rounded down. The relay tells
   the broadcaster this value. The broadcaster does not choose it.
 
