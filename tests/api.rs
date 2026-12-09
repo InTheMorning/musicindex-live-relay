@@ -6733,6 +6733,125 @@ mod socketio_limits {
             poll_until_contains(router.clone(), peer, &real_query, &real_sid, "remoteValue").await;
         assert!(!has_disconnect_packet(&accepted));
     }
+
+    #[tokio::test]
+    async fn a_malformed_sid_gets_400_and_opens_no_session() {
+        // Security audit R3: before engineioxide 0.17.9, a request with a
+        // malformed `sid` opened a new session. The relay counts a
+        // handshake only on a request with no `sid` (ADR 0007), so such a
+        // request got past the handshake rate limit.
+        let (router, _state, _clock) = test_app_with(AppConfig {
+            max_listener_connects_per_client_per_sec: 1,
+            max_listener_connections_per_client: 0,
+            ..AppConfig::for_tests()
+        });
+        let created = create_event(router.clone()).await;
+        let query = format!("event_id={}", created.event_id);
+        let peer = untrusted_peer(50);
+
+        let first = handshake(router.clone(), peer, &query).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let second = handshake(router.clone(), peer, &query).await;
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let malformed = router
+            .layer(MockConnectInfo(peer))
+            .oneshot(
+                Request::builder()
+                    .uri(session_uri(&query, "bad"))
+                    .body(Body::empty())
+                    .expect("malformed sid request"),
+            )
+            .await
+            .expect("malformed sid response");
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(malformed).await;
+        assert!(
+            !body.starts_with('0'),
+            "a malformed sid opened a session: {body:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_binary_packet_from_a_listener_closes_its_session() {
+        // Security audit R2: a listener sends no binary attachment. The
+        // relay accepts none (ADR 0014 R-BOUND-1), so a packet that
+        // announces one ends the session.
+        let (router, _state, _clock) = test_app_with(AppConfig {
+            max_listener_connects_per_client_per_sec: 0,
+            ..AppConfig::for_tests()
+        });
+        let created = create_event(router.clone()).await;
+        let peer = untrusted_peer(51);
+        let query = format!("event_id={}", created.event_id);
+
+        let opened = handshake(router.clone(), peer, &query).await;
+        let sid = handshake_sid(&body_text(opened).await);
+        connect_namespace(router.clone(), peer, &query, &sid).await;
+        poll_until_contains(router.clone(), peer, &query, &sid, "remoteValue").await;
+
+        post_packet(
+            router.clone(),
+            peer,
+            &query,
+            &sid,
+            r#"451-/event,["x",{"_placeholder":true,"num":0}]"#,
+        )
+        .await;
+        let_spawned_tasks_run().await;
+
+        let after = router
+            .layer(MockConnectInfo(peer))
+            .oneshot(
+                Request::builder()
+                    .uri(session_uri(&query, &sid))
+                    .body(Body::empty())
+                    .expect("poll request"),
+            )
+            .await
+            .expect("poll response");
+        // Engine.IO answers a poll of a closed session with `400` and
+        // "Session ID unknown".
+        assert_eq!(
+            after.status(),
+            StatusCode::BAD_REQUEST,
+            "Security audit R2: the session stayed open after a binary packet. Keep \
+             `SOCKETIO_MAX_INCOMING_BINARIES` at 0 in `src/lib.rs`."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_namespace_connect_on_one_session_takes_no_second_slot() {
+        // Security audit R5: before socketioxide 0.18.9, a second
+        // `40/event,` on one session ran the connect handler again and
+        // took a second open-connection slot that no disconnect freed
+        // (ADR 0007 §Three Limits).
+        let (router, _state, _clock) = test_app_with(AppConfig {
+            max_listener_connections_per_client: 2,
+            max_listener_connects_per_client_per_sec: 0,
+            ..AppConfig::for_tests()
+        });
+        let created = create_event(router.clone()).await;
+        let peer = untrusted_peer(52);
+        let query = format!("event_id={}", created.event_id);
+
+        let opened = handshake(router.clone(), peer, &query).await;
+        let sid = handshake_sid(&body_text(opened).await);
+        connect_namespace(router.clone(), peer, &query, &sid).await;
+        poll_until_contains(router.clone(), peer, &query, &sid, "remoteValue").await;
+        connect_namespace(router.clone(), peer, &query, &sid).await;
+        let _ = try_poll(router.clone(), peer, &query, &sid).await;
+        let_spawned_tasks_run().await;
+
+        // One slot is in use. At a limit of 2, a second session from the
+        // same address connects.
+        let reopened = handshake(router.clone(), peer, &query).await;
+        let second_sid = handshake_sid(&body_text(reopened).await);
+        connect_namespace(router.clone(), peer, &query, &second_sid).await;
+        let second =
+            poll_until_contains(router.clone(), peer, &query, &second_sid, "remoteValue").await;
+        assert!(!has_disconnect_packet(&second));
+    }
 }
 
 /// Tests for ADR 0015: the discovery document at the `uri` of the

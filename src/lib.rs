@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use socketioxide::{
-    SocketIo,
+    ParserConfig, SocketIo,
     extract::{SocketRef, State as SocketState},
 };
 use subtle::ConstantTimeEq;
@@ -168,6 +168,14 @@ const DEFAULT_MAX_SOCKETIO_CONNECTIONS: usize = 20_000;
 /// namespace connect, before the relay closes it (ADR 0007 §A Socket.IO
 /// Session With No Namespace).
 const SOCKETIO_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The binary attachments that the relay accepts in one incoming Socket.IO
+/// packet. A listener sends no binary packet, so the relay refuses each one
+/// and closes its connection (ADR 0014 R-BOUND-1, security audit R2).
+const SOCKETIO_MAX_INCOMING_BINARIES: usize = 0;
+/// The largest incoming WebSocket message and frame that the relay reads. A
+/// listener sends only short control packets. The library default is 64 MiB
+/// for a message (ADR 0014 R-BOUND-1, security audit R2).
+const SOCKETIO_WS_MAX_MESSAGE_BYTES: usize = 64 * 1024;
 /// The Engine.IO request path, the default of `SocketIoBuilder::req_path`
 /// (ADR 0007). A request to this path with no `sid` query parameter is a
 /// new Engine.IO handshake. See [`is_socketio_handshake`].
@@ -3216,6 +3224,9 @@ pub fn app(state: RelayState) -> Router {
     let artwork_max_bytes = state.inner.config.artwork_max_bytes;
     let (socket_layer, io) = SocketIo::builder()
         .connect_timeout(SOCKETIO_CONNECT_TIMEOUT)
+        .with_parser(ParserConfig::common().max_incoming_binaries(SOCKETIO_MAX_INCOMING_BINARIES))
+        .ws_max_message_size(SOCKETIO_WS_MAX_MESSAGE_BYTES)
+        .ws_max_frame_size(SOCKETIO_WS_MAX_MESSAGE_BYTES)
         .with_state(state.clone())
         .build_layer();
 
