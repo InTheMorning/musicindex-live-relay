@@ -35,7 +35,7 @@ use hyper::body::{Frame, SizeHint};
 use musicindex_build_info::BuildInfo;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use socketioxide::{
     ParserConfig, SocketIo,
@@ -59,7 +59,7 @@ use crate::store::{
 pub const BUILD_INFO: BuildInfo = musicindex_build_info::build_info!();
 
 const DEFAULT_BIND: &str = "127.0.0.1:8018";
-const DEFAULT_MAX_ACTIVE_EVENTS: usize = 10_000;
+const DEFAULT_MAX_ACTIVE_EVENTS: usize = 1_000;
 const DEFAULT_MAX_SSE_CONNECTIONS: usize = 1_000;
 const DEFAULT_TTL_SECS: u64 = 24 * 60 * 60;
 const DEFAULT_MAX_PUBLISHES_PER_EVENT_PER_SEC: u32 = 20;
@@ -85,6 +85,12 @@ const DEFAULT_BODY_READ_TIMEOUT_SECS: u64 = 30;
 const MIN_BODY_READ_TIMEOUT_SECS: u64 = 1;
 const METADATA_BODY_LIMIT_BYTES: usize = 64 * 1024;
 const REPLAY_CAPACITY: usize = 100;
+/// The payload text byte cap of the metadata replay buffer (ADR 0016 R-PAYLOAD-3).
+const REPLAY_MAX_BYTES: usize = 256 * 1024;
+/// The payload text byte cap before pending updates replace the newest entry (ADR 0016 R-PAYLOAD-4).
+const PENDING_LISTENER_MAX_BYTES: usize = 256 * 1024;
+/// The sequence numbers held by the metadata broadcast channel (ADR 0016 R-PAYLOAD-2).
+const METADATA_BROADCAST_CAPACITY: usize = 128;
 const BROADCAST_CAPACITY: usize = 128;
 const TOKEN_BYTES: usize = 32;
 const EVENT_ID_BYTES: usize = 16;
@@ -1040,7 +1046,22 @@ impl RelayState {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "invalid_token"));
         }
         let listener_delay_secs = listener_delay_secs?;
-        let metadata = body.into_metadata(event_id)?;
+        let metadata: Arc<RawValue> = {
+            let metadata = body.into_metadata(event_id)?;
+            let metadata = serde_json::value::to_raw_value(&metadata)
+                .expect("a Value has only string keys, so it serializes");
+            // The relay keeps the serialized text, and the bounds of ADR
+            // 0016 count it. A number such as `1e15` serializes longer
+            // than its request text, so the body limit alone does not
+            // bound the stored text (ADR 0016 R-PAYLOAD-6).
+            if metadata.get().len() > METADATA_BODY_LIMIT_BYTES {
+                return Err(ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "payload_too_large",
+                ));
+            }
+            metadata.into()
+        };
 
         let now = self.now();
         if !event.try_acquire_publish_slot(now, self.inner.config.max_publishes_per_event_per_sec) {
@@ -1073,16 +1094,13 @@ impl RelayState {
 
         inner.latest = Some(snapshot.clone());
         event.record_publish(now);
-        inner.replay.push_back(snapshot.clone());
-        while inner.replay.len() > REPLAY_CAPACITY {
-            inner.replay.pop_front();
-        }
+        inner.push_replay(snapshot.clone());
 
-        let metadata = snapshot.metadata.clone();
+        let metadata = Arc::clone(&snapshot.metadata);
         let listener_emit =
             inner.apply_listener_update(&self.inner.config, now, listener_delay_secs, metadata);
         drop(inner);
-        let _ = event.sender.send(snapshot);
+        let _ = event.sender.send(seq);
         if let Some(value) = listener_emit {
             self.emit_socket_remote_value(event_id, &value).await;
         }
@@ -1122,9 +1140,9 @@ impl RelayState {
     /// # Errors
     ///
     /// Returns `404 event_not_found`.
-    pub async fn listener_value(&self, event_id: &str) -> Result<Value, ApiError> {
+    pub async fn listener_value(&self, event_id: &str) -> Result<Arc<RawValue>, ApiError> {
         let event = self.get_event(event_id).await?;
-        Ok(event.inner.read().await.listener_value.clone())
+        Ok(Arc::clone(&event.inner.read().await.listener_value))
     }
 
     /// Returns the discovery document of a live item (ADR 0015).
@@ -1793,9 +1811,9 @@ impl RelayState {
         };
 
         event.touch(self.now());
-        let replay = {
+        let (replay, subscribed_seq, receiver) = {
             let inner = event.inner.read().await;
-            match last_event_id {
+            let replay = match last_event_id {
                 Some(last_event_id) => inner
                     .replay
                     .iter()
@@ -1803,15 +1821,16 @@ impl RelayState {
                     .cloned()
                     .collect(),
                 None => Vec::new(),
-            }
+            };
+            (replay, inner.seq, event.sender.subscribe())
         };
-        let receiver = event.sender.subscribe();
         let closed = event.closed.subscribe();
 
         Ok(EventSubscription {
             state: self.clone(),
             event,
             replay,
+            subscribed_seq,
             receiver,
             closed,
             client_addr,
@@ -1925,22 +1944,25 @@ impl RelayState {
                 event_id: event_id.clone(),
                 seq: inner.seq,
                 updated_at: format_timestamp(now),
-                metadata: json!({}),
+                metadata: serde_json::value::to_raw_value(&json!({}))
+                    .expect("empty objects are serializable")
+                    .into(),
             };
-            inner.replay.push_back(snapshot.clone());
-            while inner.replay.len() > REPLAY_CAPACITY {
-                inner.replay.pop_front();
-            }
+            inner.push_replay(snapshot.clone());
 
             // The `{}` joins the listener timeline with the delay of the
             // last publish, so it never arrives before the last block
             // (ADR 0004 §The Lease And The `404`).
             let delay = event.listener_delay_secs();
-            let listener_emit =
-                inner.apply_listener_update(&self.inner.config, now, delay, json!({}));
+            let listener_emit = inner.apply_listener_update(
+                &self.inner.config,
+                now,
+                delay,
+                Arc::clone(&snapshot.metadata),
+            );
             drop(inner);
 
-            let _ = event.sender.send(snapshot);
+            let _ = event.sender.send(snapshot.seq);
             if let Some(value) = listener_emit {
                 self.emit_socket_remote_value(&event_id, &value).await;
             }
@@ -1992,7 +2014,7 @@ impl RelayState {
             // Lock order (ADR 0004, payment safety): `listener_order`,
             // then `inner`.
             let listener_order = event.listener_order.lock().await;
-            let released: Vec<Value> = {
+            let released: Vec<Arc<RawValue>> = {
                 let mut inner = event.inner.write().await;
                 let mut released = Vec::new();
                 while inner
@@ -2004,7 +2026,7 @@ impl RelayState {
                         .pending_listener_updates
                         .pop_front()
                         .expect("the front was checked above");
-                    inner.listener_value = update.value.clone();
+                    inner.listener_value = Arc::clone(&update.value);
                     released.push(update.value);
                 }
                 released
@@ -2061,7 +2083,7 @@ impl RelayState {
         }
     }
 
-    async fn emit_socket_remote_value(&self, event_id: &str, metadata: &Value) {
+    async fn emit_socket_remote_value(&self, event_id: &str, metadata: &impl Serialize) {
         if let Some(io) = self.inner.socket_io.get()
             && let Some(event_ns) = io.of("/event")
             && let Err(err) = event_ns
@@ -2202,7 +2224,7 @@ struct LiveEventState {
     /// lock across an emit" still applies to the table lock, `inner`, and
     /// `display`.
     listener_order: tokio::sync::Mutex<()>,
-    sender: broadcast::Sender<MetadataSnapshot>,
+    sender: broadcast::Sender<u64>,
     /// Changes to `true` when an operator deletes the event. Each SSE stream
     /// of the event then stops. Only a delete sets it, and only a reserved
     /// item can be deleted.
@@ -2223,7 +2245,7 @@ struct LiveEventInner {
     /// §Two Timelines). It starts as `{}`. Only a publish with no delay and
     /// no waiting update, or `RelayState::release_listener_updates`, change
     /// it.
-    listener_value: Value,
+    listener_value: Arc<RawValue>,
     /// The updates that wait to reach the listener timeline, oldest first
     /// (ADR 0004 §The Pending Updates). Each release time is never earlier
     /// than the release time of the update before it, so the order of the
@@ -2239,10 +2261,29 @@ struct PendingListenerUpdate {
     /// The time the update reaches the listener timeline.
     release_at: u64,
     /// The live value of the update.
-    value: Value,
+    value: Arc<RawValue>,
 }
 
 impl LiveEventInner {
+    /// Adds a snapshot and removes oldest entries above the count or byte bound (ADR 0016 R-PAYLOAD-3).
+    fn push_replay(&mut self, snapshot: MetadataSnapshot) {
+        self.replay.push_back(snapshot);
+        let mut bytes: usize = self
+            .replay
+            .iter()
+            .map(|entry| entry.metadata.get().len())
+            .sum();
+        while self.replay.len() > 1
+            && (self.replay.len() > REPLAY_CAPACITY || bytes > REPLAY_MAX_BYTES)
+        {
+            let oldest = self
+                .replay
+                .pop_front()
+                .expect("the replay has multiple entries");
+            bytes -= oldest.metadata.get().len();
+        }
+    }
+
     /// Returns the hash of each listener image of the event: each image
     /// that the present listener value or a pending update names (ADR 0011
     /// §How A Payload Names An Image).
@@ -2253,8 +2294,7 @@ impl LiveEventInner {
                     .iter()
                     .map(|update| &update.value),
             )
-            .filter_map(|value| payload_artwork_sha256(value, event_id))
-            .map(str::to_owned)
+            .filter_map(|value| payload_artwork_sha256(value.get(), event_id))
             .collect()
     }
 
@@ -2269,10 +2309,8 @@ impl LiveEventInner {
     /// earlier than the release time of the newest pending update. It
     /// joins the pending list with that time, and returns `None`.
     ///
-    /// When the pending list already holds
-    /// `config.max_pending_listener_updates` updates, this update
-    /// replaces the newest one instead of growing the list. It keeps the
-    /// later release time of the two.
+    /// When a pending bound prevents an append, this update replaces the newest entry (ADR 0016 R-PAYLOAD-4).
+    /// It keeps the greater release time of the two updates.
     ///
     /// The caller holds this event's `inner` write lock and its
     /// `listener_order` lock. It keeps holding `listener_order` through
@@ -2284,12 +2322,12 @@ impl LiveEventInner {
         config: &AppConfig,
         now: u64,
         delay: u64,
-        value: Value,
-    ) -> Option<Value> {
+        value: Arc<RawValue>,
+    ) -> Option<Arc<RawValue>> {
         if delay == 0 && self.pending_listener_updates.is_empty() {
             // Fast path (ADR 0004 §Two Timelines): no delay and nothing
             // waits, so the update reaches the listener timeline at once.
-            self.listener_value = value.clone();
+            self.listener_value = Arc::clone(&value);
             return Some(value);
         }
 
@@ -2302,14 +2340,20 @@ impl LiveEventInner {
             .back()
             .map_or(release_at, |newest| release_at.max(newest.release_at));
 
-        if self.pending_listener_updates.len() < config.max_pending_listener_updates {
+        let pending_bytes: usize = self
+            .pending_listener_updates
+            .iter()
+            .map(|update| update.value.get().len())
+            .sum();
+        if self.pending_listener_updates.is_empty()
+            || (self.pending_listener_updates.len() < config.max_pending_listener_updates
+                && pending_bytes + value.get().len() <= PENDING_LISTENER_MAX_BYTES)
+        {
             self.pending_listener_updates
                 .push_back(PendingListenerUpdate { release_at, value });
         } else {
-            // The bound (ADR 0004 §The Pending Updates): the new update
-            // replaces the newest pending update, and keeps the later
-            // release time of the two. `AppConfig::from_env` rejects a
-            // bound below 1, so the list is not empty here.
+            // A count or byte bound replaces the newest entry (ADR 0016 R-PAYLOAD-4).
+            // The list holds one or more entries, and the greater release time stays.
             let newest = self
                 .pending_listener_updates
                 .back_mut()
@@ -2496,17 +2540,29 @@ fn artwork_sha256(state: &Value) -> Option<&str> {
     state["track"]["artwork"]["sha256"].as_str()
 }
 
-/// Returns the hash of the image of event `event_id` that a live value
-/// names, if it names one (ADR 0011 §How A Payload Names An Image). The
-/// top-level `image` string must end with
+/// Returns the hash of the image of event `event_id` that the stored live
+/// value text `payload` names, if it names one (ADR 0011 §How A Payload
+/// Names An Image). The top-level `image` string must end with
 /// `/v1/liveitems/{event_id}/artwork/{sha256}`, and the hash must be 64
 /// lowercase hexadecimal characters. The start of the URL has no check,
 /// because the relay does not know its public address.
-fn payload_artwork_sha256<'a>(value: &'a Value, event_id: &str) -> Option<&'a str> {
-    let image = value.get("image")?.as_str()?;
+///
+/// The read is typed, not a read into `Value`. With the serde_json feature
+/// `raw_value`, a `Value` read gives the object key
+/// `$serde_json::private::RawValue` a special meaning, and a publisher
+/// controls each key of the payload.
+fn payload_artwork_sha256(payload: &str, event_id: &str) -> Option<String> {
+    /// The top-level `image` field. A payload that is not an object, or
+    /// whose `image` is not a string, gives no image.
+    #[derive(Deserialize)]
+    struct ImageField {
+        image: Option<String>,
+    }
+
+    let image = serde_json::from_str::<ImageField>(payload).ok()?.image?;
     let suffix = format!("/v1/liveitems/{event_id}/artwork/");
     let (_, hash) = image.rsplit_once(&suffix)?;
-    is_sha256_hex(hash).then_some(hash)
+    is_sha256_hex(hash).then(|| hash.to_owned())
 }
 
 /// Returns the SHA-256 of `bytes` as 64 lowercase hexadecimal characters.
@@ -2533,7 +2589,7 @@ fn image_mime(body: &[u8]) -> Option<&'static str> {
 
 impl LiveEventState {
     fn new(now: u64) -> Self {
-        let (sender, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let (sender, _) = broadcast::channel(METADATA_BROADCAST_CAPACITY);
         Self {
             last_activity: AtomicU64::new(now),
             renewed_at: AtomicU64::new(now),
@@ -2544,7 +2600,9 @@ impl LiveEventState {
                 seq: 0,
                 latest: None,
                 replay: VecDeque::with_capacity(REPLAY_CAPACITY),
-                listener_value: json!({}),
+                listener_value: serde_json::value::to_raw_value(&json!({}))
+                    .expect("empty objects are serializable")
+                    .into(),
                 pending_listener_updates: VecDeque::new(),
             }),
             listener_order: tokio::sync::Mutex::new(()),
@@ -2603,7 +2661,9 @@ struct EventSubscription {
     state: RelayState,
     event: Arc<LiveEventState>,
     replay: Vec<MetadataSnapshot>,
-    receiver: broadcast::Receiver<MetadataSnapshot>,
+    /// The sequence when the receiver subscribes. The replay or client holds each update with this sequence or less.
+    subscribed_seq: u64,
+    receiver: broadcast::Receiver<u64>,
     closed: watch::Receiver<bool>,
     /// The client address this subscription counts against (ADR 0007).
     client_addr: IpAddr,
@@ -3021,7 +3081,7 @@ pub struct LatestMetadataResponse {
     pub updated_at: String,
     pub renewed_at: String,
     pub lease_expires_at: String,
-    pub metadata: Value,
+    pub metadata: Arc<RawValue>,
 }
 
 /// The response of `POST /v1/liveitems/{event_id}/display`.
@@ -3058,7 +3118,7 @@ struct MetadataSnapshot {
     event_id: String,
     seq: u64,
     updated_at: String,
-    metadata: Value,
+    metadata: Arc<RawValue>,
 }
 
 #[derive(Debug)]
@@ -3649,7 +3709,7 @@ fn display_update_to_sse(update: DisplayUpdate) -> Event {
 async fn remote_value(
     AxumState(state): AxumState<RelayState>,
     Path(event_id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<Arc<RawValue>>, ApiError> {
     Ok(Json(state.listener_value(&event_id).await?))
 }
 
@@ -3676,8 +3736,14 @@ async fn events(
 
     let stream = async_stream::stream! {
         let mut subscription = subscription;
+        let mut sent_seq = subscription.subscribed_seq;
 
         for snapshot in subscription.replay.drain(..) {
+            // A delete can come between two yields. After it, the stream
+            // sends nothing more (ADR 0004).
+            if *subscription.closed.borrow() {
+                return;
+            }
             yield Ok(snapshot_to_sse_remote_value(snapshot));
         }
 
@@ -3691,11 +3757,23 @@ async fn events(
                 received = subscription.receiver.recv() => received,
             };
             match received {
-                Ok(snapshot) => {
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
                     subscription.event.touch(subscription.state.now());
-                    yield Ok(snapshot_to_sse_remote_value(snapshot));
+                    let snapshots: Vec<_> = {
+                        let inner = subscription.event.inner.read().await;
+                        inner.replay.iter()
+                            .filter(|snapshot| snapshot.seq > sent_seq)
+                            .cloned()
+                            .collect()
+                    };
+                    for snapshot in snapshots {
+                        if *subscription.closed.borrow() {
+                            return;
+                        }
+                        sent_seq = snapshot.seq;
+                        yield Ok(snapshot_to_sse_remote_value(snapshot));
+                    }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -4263,7 +4341,10 @@ mod tests {
             .await
             .expect("latest metadata");
         assert_eq!(latest.seq, 2);
-        assert_eq!(latest.metadata, json!({"title": "Second"}));
+        assert_eq!(
+            serde_json::from_str::<Value>(latest.metadata.get()).expect("valid metadata"),
+            json!({"title": "Second"})
+        );
     }
 
     #[tokio::test]
@@ -4293,6 +4374,193 @@ mod tests {
         assert_eq!(inner.replay.len(), REPLAY_CAPACITY);
         assert_eq!(inner.replay.front().expect("front").seq, 6);
         assert_eq!(inner.replay.back().expect("back").seq, 105);
+    }
+
+    #[tokio::test]
+    async fn latest_replay_and_listener_share_one_payload_allocation() {
+        let (state, _) = test_state(1);
+        let created = state.create_event().await.expect("create event");
+        state
+            .publish_metadata(
+                &created.event_id,
+                &created.broadcaster_token,
+                Ok(0),
+                PublishMetadataRequest(json!({"title": "Live"})),
+            )
+            .await
+            .expect("publish");
+
+        let event = state.get_event(&created.event_id).await.expect("event");
+        let inner = event.inner.read().await;
+        let latest = &inner.latest.as_ref().expect("latest snapshot").metadata;
+        let replay = &inner.replay.back().expect("newest snapshot").metadata;
+        assert!(Arc::ptr_eq(latest, replay));
+        assert!(Arc::ptr_eq(latest, &inner.listener_value));
+        let payload = Arc::clone(latest);
+        drop(inner);
+        assert!(Arc::ptr_eq(
+            &payload,
+            &state
+                .latest_metadata(&created.event_id)
+                .await
+                .expect("latest metadata")
+                .metadata,
+        ));
+        assert!(Arc::ptr_eq(
+            &payload,
+            &state
+                .listener_value(&created.event_id)
+                .await
+                .expect("listener value"),
+        ));
+    }
+
+    #[tokio::test]
+    async fn replay_large_payloads_stay_within_byte_cap_and_keep_newest() {
+        let (state, _) = test_state(1);
+        let created = state.create_event().await.expect("create event");
+        for index in 1..=10 {
+            state
+                .publish_metadata(
+                    &created.event_id,
+                    &created.broadcaster_token,
+                    Ok(0),
+                    PublishMetadataRequest(json!({
+                        "index": index,
+                        "padding": "x".repeat(METADATA_BODY_LIMIT_BYTES - 64),
+                    })),
+                )
+                .await
+                .expect("publish");
+
+            let event = state.get_event(&created.event_id).await.expect("event");
+            let inner = event.inner.read().await;
+            let bytes: usize = inner
+                .replay
+                .iter()
+                .map(|entry| entry.metadata.get().len())
+                .sum();
+            assert!(bytes <= REPLAY_MAX_BYTES);
+            assert_eq!(inner.replay.back().expect("newest snapshot").seq, index);
+        }
+
+        let event = state.get_event(&created.event_id).await.expect("event");
+        assert!(event.inner.read().await.replay.len() > 1);
+    }
+
+    #[tokio::test]
+    async fn replay_keeps_one_snapshot_above_byte_cap() {
+        let event = LiveEventState::new(1);
+        let mut inner = event.inner.write().await;
+        for seq in 1..=2 {
+            inner.push_replay(MetadataSnapshot {
+                event_id: "event".to_owned(),
+                seq,
+                updated_at: format_timestamp(1),
+                metadata: serde_json::value::to_raw_value(&json!("x".repeat(REPLAY_MAX_BYTES)))
+                    .expect("valid payload")
+                    .into(),
+            });
+        }
+        assert_eq!(inner.replay.len(), 1);
+        assert_eq!(inner.replay.back().expect("newest snapshot").seq, 2);
+    }
+
+    #[tokio::test]
+    async fn pending_large_payloads_stay_bounded_and_share_newest_payload() {
+        let (state, clock) = test_state(1);
+        let created = state.create_event().await.expect("create event");
+        for index in 1..=10 {
+            state
+                .publish_metadata(
+                    &created.event_id,
+                    &created.broadcaster_token,
+                    Ok(30),
+                    PublishMetadataRequest(json!({
+                        "index": index,
+                        "padding": "x".repeat(METADATA_BODY_LIMIT_BYTES - 64),
+                    })),
+                )
+                .await
+                .expect("publish");
+
+            let event = state.get_event(&created.event_id).await.expect("event");
+            let inner = event.inner.read().await;
+            let newest = inner
+                .pending_listener_updates
+                .back()
+                .expect("pending update");
+            let latest = inner.latest.as_ref().expect("latest snapshot");
+            let bytes: usize = inner
+                .pending_listener_updates
+                .iter()
+                .map(|entry| entry.value.get().len())
+                .sum();
+            assert!(bytes <= PENDING_LISTENER_MAX_BYTES + newest.value.get().len());
+            assert!(
+                inner.pending_listener_updates.len()
+                    <= state.inner.config.max_pending_listener_updates
+            );
+            assert!(Arc::ptr_eq(&newest.value, &latest.metadata));
+            assert_eq!(latest.seq, index);
+        }
+
+        let event = state.get_event(&created.event_id).await.expect("event");
+        let pending_count = event.inner.read().await.pending_listener_updates.len();
+        assert!(pending_count > 1);
+        assert!(pending_count < 10);
+        clock.store(31, Ordering::SeqCst);
+        assert_eq!(state.release_listener_updates().await, pending_count);
+        let inner = event.inner.read().await;
+        assert!(inner.pending_listener_updates.is_empty());
+        assert!(Arc::ptr_eq(
+            &inner.listener_value,
+            &inner.latest.as_ref().expect("latest snapshot").metadata,
+        ));
+    }
+
+    #[tokio::test]
+    async fn pending_replacement_can_exceed_byte_cap_by_one_body() {
+        let event = LiveEventState::new(1);
+        let mut inner = event.inner.write().await;
+        let config = AppConfig::for_tests();
+        let first: Arc<RawValue> =
+            serde_json::value::to_raw_value(&json!("x".repeat(METADATA_BODY_LIMIT_BYTES - 3)))
+                .expect("valid payload")
+                .into();
+        let small: Arc<RawValue> = serde_json::value::to_raw_value(&json!({}))
+            .expect("valid payload")
+            .into();
+        for _ in 0..4 {
+            inner.apply_listener_update(&config, 1, 30, Arc::clone(&first));
+        }
+        inner.apply_listener_update(&config, 1, 40, small);
+        inner.apply_listener_update(&config, 1, 20, Arc::clone(&first));
+
+        let bytes: usize = inner
+            .pending_listener_updates
+            .iter()
+            .map(|entry| entry.value.get().len())
+            .sum();
+        assert!(bytes > PENDING_LISTENER_MAX_BYTES);
+        assert!(bytes <= PENDING_LISTENER_MAX_BYTES + first.get().len());
+        assert_eq!(inner.pending_listener_updates.len(), 5);
+        assert!(Arc::ptr_eq(
+            &inner
+                .pending_listener_updates
+                .back()
+                .expect("newest update")
+                .value,
+            &first,
+        ));
+        assert_eq!(
+            inner
+                .pending_listener_updates
+                .back()
+                .expect("newest update")
+                .release_at,
+            41
+        );
     }
 
     #[tokio::test]
@@ -4339,7 +4607,10 @@ mod tests {
             .latest_metadata(&created.event_id)
             .await
             .expect("latest");
-        assert_eq!(latest.metadata, payload);
+        assert_eq!(
+            serde_json::from_str::<Value>(latest.metadata.get()).expect("valid metadata"),
+            payload
+        );
     }
 
     #[tokio::test]
@@ -4662,7 +4933,10 @@ mod tests {
             .latest_metadata(&created.event_id)
             .await
             .expect("snapshot still present");
-        assert_eq!(latest.metadata, json!({"title": "Live"}));
+        assert_eq!(
+            serde_json::from_str::<Value>(latest.metadata.get()).expect("valid metadata"),
+            json!({"title": "Live"})
+        );
     }
 
     #[tokio::test]
@@ -4720,7 +4994,10 @@ mod tests {
         assert_eq!(subscription.replay.len(), 1);
         let replayed = &subscription.replay[0];
         assert_eq!(replayed.seq, published.seq + 1);
-        assert_eq!(replayed.metadata, json!({}));
+        assert_eq!(
+            serde_json::from_str::<Value>(replayed.metadata.get()).expect("valid metadata"),
+            json!({})
+        );
     }
 
     #[tokio::test]
@@ -4755,7 +5032,10 @@ mod tests {
             .latest_metadata(&created.event_id)
             .await
             .expect("event is on air again");
-        assert_eq!(latest.metadata, json!({"title": "Back"}));
+        assert_eq!(
+            serde_json::from_str::<Value>(latest.metadata.get()).expect("valid metadata"),
+            json!({"title": "Back"})
+        );
     }
 
     #[tokio::test]
@@ -4769,6 +5049,27 @@ mod tests {
         let event = state.get_event(&created.event_id).await.expect("event");
         assert_eq!(event.last_activity.load(Ordering::Relaxed), 1);
         assert!(event.inner.read().await.latest.is_none());
+    }
+
+    #[test]
+    fn max_active_events_defaults_to_one_thousand_from_env() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let previous = std::env::var_os("MAX_ACTIVE_EVENTS");
+        // SAFETY: `ENV_LOCK` serializes the environment changes in these tests.
+        unsafe {
+            std::env::remove_var("MAX_ACTIVE_EVENTS");
+        }
+        let result = AppConfig::from_env();
+        // SAFETY: the same lock protects restoration of the initial value.
+        unsafe {
+            if let Some(previous) = previous {
+                std::env::set_var("MAX_ACTIVE_EVENTS", previous);
+            }
+        }
+        assert_eq!(
+            result.expect("valid configuration").max_active_events,
+            1_000
+        );
     }
 
     #[test]
@@ -5177,7 +5478,10 @@ mod tests {
         let event_id = "event-1";
         let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let valid = json!({ "image": format!("any-start/v1/liveitems/{event_id}/artwork/{hash}") });
-        assert_eq!(payload_artwork_sha256(&valid, event_id), Some(hash));
+        assert_eq!(
+            payload_artwork_sha256(&valid.to_string(), event_id).as_deref(),
+            Some(hash)
+        );
         for value in [
             json!({ "image": format!("/v1/liveitems/other/artwork/{hash}") }),
             json!({ "image": format!("/v1/liveitems/{event_id}/artwork/{}A", &hash[..63]) }),
@@ -5185,9 +5489,24 @@ mod tests {
             json!({ "image": 4 }),
             json!({ "title": "no image" }),
             json!({ "image": format!("/v1/liveitems/{event_id}/artwork/{}", &hash[..63]) }),
+            json!({ "$serde_json::private::RawValue": "not JSON", "z": 0 }),
+            json!("a string payload"),
         ] {
-            assert_eq!(payload_artwork_sha256(&value, event_id), None, "{value}");
+            assert_eq!(
+                payload_artwork_sha256(&value.to_string(), event_id),
+                None,
+                "{value}"
+            );
         }
+        // The special key of `raw_value` does not hide the image.
+        let with_key = json!({
+            "$serde_json::private::RawValue": "not JSON",
+            "image": format!("/v1/liveitems/{event_id}/artwork/{hash}"),
+        });
+        assert_eq!(
+            payload_artwork_sha256(&with_key.to_string(), event_id).as_deref(),
+            Some(hash)
+        );
     }
 
     // ADR 0004, payment safety: the listener value and its Socket.IO emit

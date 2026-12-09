@@ -77,6 +77,10 @@ See "A lease expires" below.
 
 ### State is in memory
 
+The metadata replay can hold fewer than 100 updates when large payloads reach its 256 KiB byte cap (ADR 0016).
+
+A publish gets `413 payload_too_large` when the compact JSON text of the payload is longer than 64 KiB, also when the request body is shorter (ADR 0016 R-PAYLOAD-6).
+
 A restart of this process discards ephemeral live items, their broadcaster
 tokens, every latest snapshot, and every replay buffer. Every ephemeral event
 dies, its stored token becomes invalid, and listeners must tune to a new event

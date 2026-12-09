@@ -88,6 +88,10 @@ work is open. It does not give the status of each ADR again.
     request head, and an idle keep-alive connection.
   - `BODY_READ_TIMEOUT_SECS` (default 30) gives `408 request_body_timeout`
     to a body that is not complete in time.
+- Each event keeps at most about 640 KiB of payload text (ADR 0016,
+  Proposed). The holders share one copy of each payload, and the replay
+  and the pending listener updates have a byte cap of 256 KiB each.
+  `MAX_ACTIVE_EVENTS` has a default of 1,000.
 - The relay shows its build values in the form of musicindex ADR 0083, which
   owns the rules. `GET /v1/liveitems/info` gives `version`, `git_revision`
   and `built_at`, and `--version` prints one line. `build.rs` calls the crate
@@ -111,6 +115,7 @@ work is open. It does not give the status of each ADR again.
 
 ### Open Work
 
+- ADR 0016 waits for the acceptance of the operator.
 - ADR 0004 waits for the visual gate of
   `docs/reviews/adr-0004-implementation-review.md`: a Socket.IO app check.
 - The release workflow of ADR 0010 has not run. The Docker build and the

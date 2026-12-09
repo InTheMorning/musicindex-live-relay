@@ -17,6 +17,8 @@ Environment=BIND=127.0.0.1:8018
 ExecStart=/usr/bin/musicindex-live-relay
 Restart=on-failure
 RestartSec=5s
+# ADR 0016 limits the memory of the service.
+MemoryMax=2G
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

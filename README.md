@@ -378,6 +378,7 @@ Status codes:
 - `404` when the event does not exist.
 - `408` with error code `request_body_timeout` when the body does not complete in `BODY_READ_TIMEOUT_SECS` seconds (ADR 0008). See "Deployment" below.
 - `413` when the request body exceeds 64 KiB.
+  The code is `payload_too_large`. The same `413` comes when the compact JSON text of the payload exceeds 64 KiB (ADR 0016 R-PAYLOAD-6).
 - `429` when per-event publish rate limit is exceeded. A bad `Listener-Delay-Secs` header does not use a slot of this limit.
 
 The relay matches the `Bearer` scheme without regard to case, such as `bearer` and `BEARER`.
@@ -535,7 +536,8 @@ id: <seq>
 data: {"title":"...","image":"...","line":["..."],"value":{...},"type":"person"}
 ```
 
-When `Last-Event-ID` is present and valid, the relay replays buffered events with `seq > Last-Event-ID` before streaming live updates. The replay buffer keeps the last 100 metadata updates per live item.
+When `Last-Event-ID` is present and valid, the relay replays buffered events with `seq > Last-Event-ID` before streaming live updates.
+The replay buffer keeps the last 100 metadata updates and at most 256 KiB of payload text for each live item.
 
 The replay buffer is in memory only. After a restart, a reserved item has an empty replay buffer, and its `seq` starts again at zero. See "Restart And Idle TTL" above.
 
@@ -1112,7 +1114,7 @@ The relay reads configuration from environment variables.
 | Variable | Default | Description |
 | --- | --- | --- |
 | `BIND` | `127.0.0.1:8018` | Socket address to listen on. |
-| `MAX_ACTIVE_EVENTS` | `10000` | Maximum number of live items kept in memory. |
+| `MAX_ACTIVE_EVENTS` | `1000` | Maximum number of live items kept in memory. |
 | `MAX_SSE_CONNECTIONS` | `1000` | Maximum concurrent SSE streams. |
 | `EVENT_TTL_SECS` | `86400` | Time before inactive events expire. A reserved item does not expire. |
 | `MAX_CREATES_PER_SEC` | `50` | Global cap on `POST /v1/liveitems` per second. Returns 429 when exceeded. |

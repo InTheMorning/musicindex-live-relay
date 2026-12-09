@@ -198,16 +198,16 @@ async fn create_publish_and_fetch_latest_snapshot() {
             Request::builder()
                 .uri(format!("/v1/liveitems/{}/metadata", accepted.event_id))
                 .body(Body::empty())
-                .expect("latest request"),
+                .expect("metadata request"),
         )
         .await
-        .expect("latest response");
+        .expect("metadata response");
 
     assert_eq!(response.status(), StatusCode::OK);
     let latest: LatestMetadataResponse = read_json(response).await;
     assert_eq!(latest.seq, 1);
     assert_eq!(
-        latest.metadata,
+        serde_json::from_str::<Value>(latest.metadata.get()).expect("valid metadata"),
         json!({"title": "Now Playing", "artist": "Relay Test"})
     );
 }
@@ -457,16 +457,60 @@ async fn publish_body_over_limit_returns_413() {
 }
 
 #[tokio::test]
+async fn publish_whose_stored_text_is_over_the_body_limit_returns_413() {
+    let router = test_app();
+    let created = create_event(router.clone()).await;
+
+    // `1e15` has 4 bytes in the request and 18 bytes in the stored text
+    // (`1000000000000000.0`). The request is under the body limit, and
+    // the stored text is over it (ADR 0016 R-PAYLOAD-6).
+    let count = 13_000;
+    let body = format!("[{}]", vec!["1e15"; count].join(","));
+    assert!(body.len() < 64 * 1024);
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/liveitems/{}/metadata", created.event_id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", created.broadcaster_token),
+                )
+                .body(Body::from(body))
+                .expect("publish request"),
+        )
+        .await
+        .expect("publish response");
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let error: Value = read_json(response).await;
+    assert_eq!(error["error"], "payload_too_large");
+
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/liveitems/{}/metadata", created.event_id))
+                .body(Body::empty())
+                .expect("metadata request"),
+        )
+        .await
+        .expect("metadata response");
+    assert_ne!(response.status(), StatusCode::OK, "a refused body was kept");
+}
+
+#[tokio::test]
 async fn unknown_event_id_returns_404() {
     let response = test_app()
         .oneshot(
             Request::builder()
                 .uri("/v1/liveitems/missing/metadata")
                 .body(Body::empty())
-                .expect("latest request"),
+                .expect("metadata request"),
         )
         .await
-        .expect("latest response");
+        .expect("metadata response");
 
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
@@ -574,6 +618,158 @@ async fn sse_stream_receives_socket_io_compatible_remote_value_event() {
     assert!(chunk.contains("id: 1"), "{chunk}");
     assert!(chunk.contains("\"title\":\"Live\""), "{chunk}");
     assert!(!chunk.contains("\"metadata\""), "{chunk}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn sse_sends_three_snapshots_after_open_in_sequence_without_duplicates() {
+    let (router, _state, _clock) = test_app_with(AppConfig::for_tests());
+    let created = create_event(router.clone()).await;
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&created.events_url)
+                .body(Body::empty())
+                .expect("events request"),
+        )
+        .await
+        .expect("events response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+
+    for index in 1..=3 {
+        let response = publish(
+            router.clone(),
+            &created.event_id,
+            Some(&created.broadcaster_token),
+            json!({"index": index}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    for index in 1..=3 {
+        let chunk = next_sse_chunk(&mut body).await;
+        assert_eq!(
+            chunk,
+            format!("event: remoteValue\nid: {index}\ndata: {{\"index\":{index}}}\n\n")
+        );
+    }
+    assert!(
+        timeout(Duration::from_millis(1), body.frame())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn lagged_metadata_sse_sends_retained_replay_once_in_sequence() {
+    let (router, _state, _clock) = test_app_with(AppConfig {
+        max_publishes_per_event_per_sec: 0,
+        ..AppConfig::for_tests()
+    });
+    let created = create_event(router.clone()).await;
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&created.events_url)
+                .body(Body::empty())
+                .expect("events request"),
+        )
+        .await
+        .expect("events response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+
+    for index in 1..=150 {
+        let response = publish(
+            router.clone(),
+            &created.event_id,
+            Some(&created.broadcaster_token),
+            json!({"index": index}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    for index in 51..=150 {
+        let chunk = next_sse_chunk(&mut body).await;
+        assert_eq!(
+            chunk,
+            format!("event: remoteValue\nid: {index}\ndata: {{\"index\":{index}}}\n\n")
+        );
+    }
+    assert!(
+        timeout(Duration::from_millis(1), body.frame())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn shared_payload_keeps_checked_json_bytes_on_http_and_sse() {
+    let router = test_app();
+    let created = create_event(router.clone()).await;
+    let payload = json!({
+        "precise": 0.04394052357514643,
+        "text": "é\n\"",
+        "nested": [null, false, {"z": 2, "a": 1}],
+    });
+    let checked: Value = serde_json::from_str(&payload.to_string()).expect("checked payload");
+    let expected = checked.to_string();
+    let response = publish(
+        router.clone(),
+        &created.event_id,
+        Some(&created.broadcaster_token),
+        payload,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&created.remote_value_url)
+                .body(Body::empty())
+                .expect("remoteValue request"),
+        )
+        .await
+        .expect("remoteValue response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response bytes");
+    assert_eq!(bytes.as_ref(), expected.as_bytes());
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&created.metadata_url)
+                .body(Body::empty())
+                .expect("metadata request"),
+        )
+        .await
+        .expect("metadata response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let latest: LatestMetadataResponse = read_json(response).await;
+    assert_eq!(latest.metadata.get(), expected);
+
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri(&created.events_url)
+                .header("Last-Event-ID", "0")
+                .body(Body::empty())
+                .expect("events request"),
+        )
+        .await
+        .expect("events response");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        next_sse_chunk(&mut response.into_body()).await,
+        format!("event: remoteValue\nid: 1\ndata: {expected}\n\n")
+    );
 }
 
 #[tokio::test]
@@ -791,10 +987,10 @@ async fn latest_metadata_includes_renewed_at_and_lease_expires_at() {
             Request::builder()
                 .uri(format!("/v1/liveitems/{}/metadata", created.event_id))
                 .body(Body::empty())
-                .expect("latest request"),
+                .expect("metadata request"),
         )
         .await
-        .expect("latest response");
+        .expect("metadata response");
 
     assert_eq!(response.status(), StatusCode::OK);
     let body: LatestMetadataResponse = read_json(response).await;
@@ -1209,7 +1405,7 @@ mod listener_timeline {
             .await
             .expect("metadata response");
         let latest: LatestMetadataResponse = read_json(response).await;
-        latest.metadata
+        serde_json::from_str(latest.metadata.get()).expect("valid metadata")
     }
 
     #[tokio::test]
@@ -1436,10 +1632,14 @@ mod listener_timeline {
         // A client that connects now, before the release, gets "Old", not
         // the newest published payload.
         assert_eq!(
-            state
-                .listener_value(&created.event_id)
-                .await
-                .expect("listener value"),
+            serde_json::from_str::<Value>(
+                state
+                    .listener_value(&created.event_id)
+                    .await
+                    .expect("listener value")
+                    .get()
+            )
+            .expect("valid listener value"),
             json!({"title": "Old"})
         );
     }
@@ -2687,6 +2887,58 @@ mod reserved {
             .await;
             assert_eq!(response.status(), StatusCode::OK);
             assert!(!state_file.exists(), "a disabled feature opens no file");
+        }
+
+        #[tokio::test]
+        async fn a_replay_stops_at_the_delete_between_two_snapshots() {
+            let (router, _dir, _state_file) = reserved_app();
+            let reserved = reserve_ok(router.clone(), None).await;
+            for index in 1..=3 {
+                let response = publish(
+                    router.clone(),
+                    &reserved.event_id,
+                    Some(&reserved.broadcaster_token),
+                    json!({ "index": index }),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+            }
+
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/v1/liveitems/{}/events", reserved.event_id))
+                        .header("last-event-id", "0")
+                        .body(Body::empty())
+                        .expect("events request"),
+                )
+                .await
+                .expect("events response");
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut body = response.into_body();
+            let chunk = next_sse_chunk(&mut body).await;
+            assert!(chunk.contains("id: 1\n"), "{chunk}");
+
+            let response = delete(router, &reserved.event_id, Some(ADMIN_TOKEN)).await;
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+            let ended = timeout(Duration::from_secs(2), async {
+                while let Some(frame) = body.frame().await {
+                    let frame = frame.expect("frame");
+                    if let Some(data) = frame.data_ref() {
+                        assert!(
+                            !String::from_utf8_lossy(data).contains("remoteValue"),
+                            "a deleted item sent a replay snapshot"
+                        );
+                    }
+                }
+            })
+            .await;
+            assert!(
+                ended.is_ok(),
+                "the SSE stream of a deleted item did not stop"
+            );
         }
 
         #[tokio::test]
@@ -4955,6 +5207,63 @@ mod reserved {
         /// Tests for the artwork store of ADR 0003, task 002.
         mod artwork {
             use super::*;
+
+            /// Sends `body` as the publish text, with no change to the key
+            /// order.
+            async fn publish_text(
+                router: axum::Router,
+                reserved: &ReserveEventResponse,
+                body: &'static str,
+            ) -> axum::response::Response {
+                router
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(format!("/v1/liveitems/{}/metadata", reserved.event_id))
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header(
+                                header::AUTHORIZATION,
+                                format!("Bearer {}", reserved.broadcaster_token),
+                            )
+                            .body(Body::from(body))
+                            .expect("publish request"),
+                    )
+                    .await
+                    .expect("publish response")
+            }
+
+            #[tokio::test]
+            async fn a_payload_with_the_raw_value_key_does_not_stop_an_upload() {
+                let (router, _state, _clock, _dir, _) = display_app();
+                let reserved = reserve_ok(router.clone(), None).await;
+
+                // The first key is ordinary, so the request parse keeps the
+                // special key as a literal key. The stored text puts it
+                // first, so a `Value` read of the stored text fails.
+                let response = publish_text(
+                    router.clone(),
+                    &reserved,
+                    r#"{"z":0,"$serde_json::private::RawValue":"not JSON"}"#,
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+
+                upload_ok(router.clone(), &reserved, &jpeg_bytes(7)).await;
+
+                let response = get(
+                    router,
+                    format!("/v1/liveitems/{}/remoteValue", reserved.event_id),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("read body");
+                assert_eq!(
+                    body.as_ref(),
+                    br#"{"$serde_json::private::RawValue":"not JSON","z":0}"#
+                );
+            }
 
             #[tokio::test]
             async fn an_upload_and_a_read_give_the_same_bytes_and_the_three_headers() {

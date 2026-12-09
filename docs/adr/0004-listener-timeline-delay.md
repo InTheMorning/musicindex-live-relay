@@ -4,6 +4,8 @@
 
 Accepted - 2026-10-06.
 
+- Changed by: ADR 0016
+
 Accepted 2026-10-06 by the operator, as written. Items 1 and 2 of §Before
 Acceptance are done: publisher ADR 0011 is accepted, and
 `docs/interoperability.md` names this ADR. Item 3, the `v4vmm` view, stays
