@@ -39,9 +39,11 @@ A body with exactly the keys `event_id` and `metadata` is the wrapped form. Any
 other object is a direct live value payload, and the relay passes it through
 without interpretation.
 
-Listener apps read the direct form and find payment splits in
-`value.destinations`. A broadcaster that sends the wrapped form reaches no
-listener with its splits, and this service reports no error for that.
+Listener apps find payment splits in `value.destinations` of the payload.
+For a wrapped body, the relay removes the wrapper and sends only the
+`metadata` value to listeners. A body with one more key is not wrapped.
+Listeners then get the full object, wrapper keys included, and this service
+reports no error for that.
 
 `musicindex-live-publisher` has a unit test that asserts its payload never has
 exactly the keys `event_id` and `metadata`. Do not change the separation rule
@@ -63,11 +65,11 @@ gives a discovery document with the URLs of the listener routes (ADR 0015).
 The publisher writes the `uri`, and musicindex-lib and the apps read it.
 Keep the field names of the document and its `version` stable.
 
-### A `404` means a dead event
+### A `404 event_not_found` means a dead event
 
 HitIt tests a stored event with `GET /v1/liveitems/{event_id}/metadata`. A
-`404` tells the operator that the event no longer exists. Keep that status code
-stable.
+`404` with the error code `event_not_found` tells the operator that the event
+no longer exists. Keep that status code and that error code stable.
 
 A lease expiry also gives a `404`, with the error code `metadata_not_found`.
 The event continues to exist, and a new publish brings it back on air.
@@ -77,10 +79,6 @@ See "A lease expires" below.
 
 ### State is in memory
 
-The metadata replay can hold fewer than 100 updates when large payloads reach its 256 KiB byte cap (ADR 0016).
-
-A publish gets `413 payload_too_large` when the compact JSON text of the payload is longer than 64 KiB, also when the request body is shorter (ADR 0016 R-PAYLOAD-6).
-
 A restart of this process discards ephemeral live items, their broadcaster
 tokens, every latest snapshot, and every replay buffer. Every ephemeral event
 dies, its stored token becomes invalid, and listeners must tune to a new event
@@ -89,6 +87,17 @@ below.
 
 HitIt keeps its own registry of the events that it created. It reports a dead
 event to the operator and does not silently replace it.
+
+### A payload has size limits
+
+ADR 0016 gives these limits.
+
+- A publish body has a limit of 64 KiB. A larger body gets `413` with a
+  plain text body and no error code.
+- The compact JSON text of the payload also has a limit of 64 KiB. A larger
+  text gets `413 payload_too_large`, also when the request body is smaller.
+- The metadata replay keeps at most 100 updates and 256 KiB of payload text.
+  With large payloads, it can hold fewer than 100 updates.
 
 ### Two classes of live item
 
@@ -111,7 +120,9 @@ after a restart it serves `{}` until the next publish:
 - A keepalive gives `409` with the error code `lease_expired`. The
   broadcaster must publish to go back on air.
 - The sequence number starts again at zero, and the replay buffer is empty.
-  An SSE client that keeps a `Last-Event-ID` sees the reset.
+  An SSE client that sends an old `Last-Event-ID` gets no replay. The next
+  `id` can be lower than its `Last-Event-ID`, and the relay sends no other
+  sign of the reset.
 
 The lease applies to a reserved item. A lease expiry removes the snapshot,
 and the item stays. A corrupt state file stops the relay at startup. The
@@ -132,7 +143,7 @@ client address: Socket.IO connections, `/events` streams and
 | Limit | Default | Result at the limit |
 |---|---|---|
 | Open listener connections | 50 | Socket.IO: `{}`, then a disconnect. SSE: `429 listener_limit_reached`. |
-| New listener connections in one second | 10 | The same |
+| New listener connections in one second | 10 | SSE: `429 listener_limit_reached`. An Engine.IO handshake also gets `429 listener_limit_reached`. |
 | Open Socket.IO connections of the full relay | 20000 | Socket.IO: `{}`, then a disconnect |
 
 - After `{}` and a disconnect, the Socket.IO client does not reconnect. An
@@ -214,7 +225,7 @@ TTL.
 ### The display state and the images are in memory only
 
 ADR 0003 adds three display routes and two artwork routes for a reserved
-item. Tasks 001 and 002 of the display state plan implement them:
+item:
 
 - `POST /v1/liveitems/{event_id}/display` publishes a display state. It needs
   the broadcaster token.
@@ -305,49 +316,10 @@ A client that loses the token loses the event. HitIt writes each token to a
 file with mode `0600` for this reason, and never puts a token in a database or
 a log.
 
-## Requested Work
+### Listener routes follow the publish delay
 
-### Long-lived live items
-
-A weekly show and a permanent station both need an event that survives a
-restart of this process and the idle TTL. An ephemeral event does not.
-
-ADR 0001 in this repository records the decision, and it is Implemented on
-2026-10-04. A reserved item survives a restart and the idle TTL, and the
-operator can list and delete reserved items. The review is
-`docs/reviews/adr-0001-implementation-review.md`. The operator procedures are
-in `docs/runbooks/reserved-live-items.md`.
-
-The requirement, from the 2026-09-06 chain review:
-
-- An option to reserve a live item that survives a process restart.
-- Durable storage for the identifier and the token hash of a reserved item.
-- A clear difference between a short event, for one show, and a reserved
-  event, for a station.
-
-This is a decision for this repository. HitIt ADR 0059 records it as
-follow-up work and its event registry already stores what a resume needs.
-
-### Per-transport delay for live payloads
-
-`musicindex-live-publisher` holds each payload for a configured stream delay
-before it sends the payload here. The delay accounts for the encoder, the
-icecast queue, and the player buffer. The listener's app changes the value
-block near the moment that listener hears the track change.
-
-That delay is a property of live delivery. It is not a property of the audio.
-The publisher applies it before the payload reaches this service. Each consumer
-receives the delayed version. This includes a snapshot read that a control
-surface uses to show what listeners receive.
-
-The question for this repository was whether to apply the delay here to the
-socket.io emission only, with no delay at the publisher. The
-publisher would then send on sight. This service would hold the socket.io
-emission for the target delay. The HTTP snapshot would show the current truth
-without a delay.
-
-Answer: ADR 0004 (Accepted 2026-10-06). The relay code now applies this
-timing:
+ADR 0004 gives two timelines of the same updates. The broadcaster sends the
+delay of each publish in the `Listener-Delay-Secs` header. See `README.md`.
 
 - Socket.IO `remoteValue`, and the value it sends on connect, wait for the
   delay of the last publish.
@@ -361,11 +333,13 @@ A lease expiry also joins this timing. It reaches Socket.IO and
 arrives before the last block. The consumers that wait for an in-band key,
 such as the ICY sync of the private app, need the instant routes.
 
-The broadcaster sends the delay with each publish, in the
-`Listener-Delay-Secs` header. See `README.md`. Publisher ADR 0011 removes
-the delay from the publisher side. Until that change reaches production,
-the delay could apply two times. A measurement of the real delay is still
-necessary to select a good value.
+`GET /remoteValue` gives the value that listeners have now.
+`GET /metadata` gives the newest publish.
+
+Publisher ADR 0011 moves the delay from the publisher to the relay. If a
+publisher also holds each payload for the delay, the delay applies two
+times. A measurement of the real delay is still necessary to select a good
+value.
 
 ## References
 

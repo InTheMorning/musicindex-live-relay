@@ -20,9 +20,12 @@ The result is `packaging/arch/musicindex-live-relay-VERSION-1-x86_64.pkg.tar.zst
 
 ## Debian Package
 
-Install the tool and the target one time:
+Install the tool and the target one time. The build also needs a musl C
+compiler for the bundled SQLite. On Debian and Ubuntu, the package
+`musl-tools` gives it.
 
 ```sh
+sudo apt-get install --yes musl-tools
 cargo install cargo-deb --locked
 rustup target add x86_64-unknown-linux-musl
 ```

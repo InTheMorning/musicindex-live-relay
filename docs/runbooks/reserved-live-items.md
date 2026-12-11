@@ -404,9 +404,12 @@ the restart loop, and systemd marks the unit `failed`.
 6. If you have a backup, copy it into place:
 
    ```sh
-   sudo install -m 0600 /root/reserved-items-<time>.sqlite3 \
+   sudo install -m 0600 -o musicindex-live-relay -g musicindex-live-relay \
+     /root/reserved-items-<time>.sqlite3 \
      /var/lib/musicindex-live-relay/reserved-items.sqlite3
    ```
+
+   The owner is the service user, so that the relay can open the file.
 
 7. If you have no backup, remove the damaged file. The relay makes a new empty
    file at the next start:

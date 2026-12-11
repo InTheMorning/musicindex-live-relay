@@ -2,7 +2,31 @@
 
 `musicindex-live-relay` is a small Rust service for relaying live metadata updates over HTTP, Socket.IO, and server-sent events.
 
-The service is intentionally memory-only for v1. Clients create a live item and receive a one-time broadcaster token. They publish metadata with that token. Public listeners receive `remoteValue` updates over Socket.IO. HTTP snapshot reads and SSE are fallback and debug transports.
+A broadcaster creates a live item and receives a broadcaster token one time. It publishes metadata with that token. Listener apps receive `remoteValue` updates over Socket.IO. HTTP snapshot reads and SSE are fallback and debug transports.
+
+The relay keeps all live state in memory. Only the identity of a reserved live item goes to a file on disk. See "Reserve Live Item" below.
+
+## Quick Start
+
+These commands start a relay on the local host, make a live item, publish one value and read that value. They use `curl` and `jq`.
+
+```sh
+cargo run
+```
+
+In a second terminal:
+
+```sh
+curl -sS -X POST http://127.0.0.1:8018/v1/liveitems > item.json
+EVENT_ID="$(jq -r .event_id item.json)"
+TOKEN="$(jq -r .broadcaster_token item.json)"
+curl -sS -X POST "http://127.0.0.1:8018/v1/liveitems/$EVENT_ID/metadata" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"title":"Artist - Title","value":{"model":{"type":"lightning","method":"keysend"},"destinations":[]}}'
+curl -sS "http://127.0.0.1:8018/v1/liveitems/$EVENT_ID/remoteValue"
+```
+
+The last command gives the published value. A listener app gets the same value over Socket.IO. See "Subscribe With Socket.IO" below. Keep `item.json` private, because it holds the broadcaster token.
+
+The event goes off air 90 seconds after the last publish. Send a keepalive or a new publish before that time. See "The Lease" below.
 
 ## Clients And Neighbors
 
@@ -47,9 +71,25 @@ The column "Section" names the part of "API" below that gives the bodies and the
 
 Base the public URLs advertised in RSS on the deployment's external origin. The `api.musicindex.org` examples below show the MusicIndex deployment, not a hosting requirement.
 
-All live state is process-local. Restarting the process drops ephemeral live items, broadcaster tokens, latest snapshots, and replay buffers.
+All live state is process-local. A restart of the process removes each ephemeral live item and its broadcaster token, each latest snapshot, and each replay buffer.
 
 A reserved live item also writes its identity to a SQLite state file. A restart restores the identity, but not the snapshot. See "Reserve Live Item" below.
+
+### Error Bodies
+
+The relay gives an error as a JSON object with one key, `error`. Its value is the error code:
+
+```json
+{"error": "event_not_found"}
+```
+
+A client reads the error code, not only the status code. Two answers can have the same status code and different error codes. For example, `404 event_not_found` means that the event does not exist, and `404 metadata_not_found` means that the event is off air.
+
+Some answers come from the HTTP layer before the relay reads the request. These answers have a plain text body and no error code:
+
+- `413` when a body with a `Content-Length` header is larger than the body limit of the route. On a publish, a streamed body larger than 64 KiB also gets this answer.
+- `415` when a publish has no `Content-Type: application/json` header.
+- `400` when the body of a publish is not correct JSON.
 
 ## The Lease
 
@@ -64,13 +104,17 @@ must be from 10 to 86400 seconds. The relay computes the keepalive interval as
 broadcaster does not select this interval.
 
 When a lease expires, the relay removes the event snapshot, advances
-`seq`, and sends `{}` one time to `remoteValue`, the SSE stream, and
-Socket.IO. The event itself stays. A reserved event keeps its identifier
-and its token. The next publish brings the event back on air.
+`seq`, and sends `{}` one time to each transport. The event itself stays.
+A reserved event keeps its identifier and its token. The next publish
+brings the event back on air.
 
-A background task checks all leases each second. No transport serves the
-removed snapshot after an expiry. The replay buffer does not serve it
-either.
+The SSE stream and `GET /metadata` get the expiry immediately. Socket.IO and
+`GET /remoteValue` get the `{}` after the delay of the last publish, so the
+`{}` never arrives before the last block. Until then, they keep the last
+listener value. See "The Listener Timeline" below.
+
+A background task checks all leases each second. After an expiry, the
+replay buffer does not serve the removed snapshot.
 
 ## The Listener Timeline
 
@@ -123,7 +167,13 @@ Response:
 
 `live_item_url` is the path of the `musicindex` live value (ADR 0015). See "The `musicindex` Live Value" below.
 
-The broadcaster token is returned only once. The service stores only a SHA-256 hash of the token and validates it with constant-time comparison.
+The relay returns the broadcaster token one time only. It stores only a SHA-256 hash of the token, and it compares a token in constant time.
+
+Status codes:
+
+- `200` with the new live item.
+- `429` with error code `create_rate_limited` when the relay got `MAX_CREATES_PER_SEC` create requests in the present second of its clock. This limit is for all clients together.
+- `503` with error code `max_active_events_reached` when the relay holds `MAX_ACTIVE_EVENTS` live items.
 
 ### Reserve Live Item
 
@@ -319,9 +369,9 @@ Request body:
 
 The path `event_id` and body `event_id` must match.
 
-The wrapped form is a debug and inspection shape. Listener apps read the direct form below, so a broadcaster that wants payment splits to reach listeners must send the direct form. See `docs/interoperability.md`.
+The relay removes the wrapper and keeps only the `metadata` value. Listeners get that value. The wrapped form is a debug and inspection shape. `musicindex-live-publisher` sends the direct form below. See `docs/interoperability.md`.
 
-For compatibility with the widely used Socket.IO live value implementation, the relay also accepts the live value payload directly:
+For compatibility with the widely used Socket.IO live value implementation, the relay also accepts the live value payload directly. "`remoteValue` Payload" below gives the recommended shape:
 
 ```json
 {
@@ -370,20 +420,25 @@ Response:
 
 Status codes:
 
-- `400` when the path and body event IDs differ.
+- `200` when the relay accepts the publish.
+- `400` with error code `event_id_mismatch` when the path and body event IDs differ. The error code is `invalid_event_id` when the body `event_id` is not a string.
+- `400` with a plain text body when the body is not correct JSON. See "Error Bodies" above.
 - `400` with error code `invalid_listener_delay` when the `Listener-Delay-Secs` value is not a whole number from 0 to `MAX_LISTENER_DELAY_SECS`.
 - `400` with the same error code when the request sends `Listener-Delay-Secs` more than one time.
-- `401` when the bearer token is missing or malformed.
-- `403` when the bearer token is wrong.
-- `404` when the event does not exist.
+- `401` with error code `missing_bearer_token`, `invalid_bearer_token` or `invalid_authorization_header` when the bearer token is missing or malformed.
+- `403` with error code `invalid_token` when the bearer token is wrong.
+- `404` with error code `event_not_found` when the event does not exist.
 - `408` with error code `request_body_timeout` when the body does not complete in `BODY_READ_TIMEOUT_SECS` seconds (ADR 0008). See "Deployment" below.
-- `413` when the request body exceeds 64 KiB.
-  The code is `payload_too_large`. The same `413` comes when the compact JSON text of the payload exceeds 64 KiB (ADR 0016 R-PAYLOAD-6).
-- `429` when per-event publish rate limit is exceeded. A bad `Listener-Delay-Secs` header does not use a slot of this limit.
+- `413` with a plain text body when the request body is larger than 64 KiB. See "Error Bodies" above.
+- `413` with error code `payload_too_large` when the compact JSON text of the payload is larger than 64 KiB (ADR 0016 R-PAYLOAD-6). This can occur with a smaller request body. For example, a number such as `1e15` has more characters in its compact form.
+- `415` with a plain text body when the request has no `Content-Type: application/json` header.
+- `429` with error code `publish_rate_limited` when the per-event publish rate limit is exceeded. A bad `Listener-Delay-Secs` header does not use a slot of this limit.
 
 The relay matches the `Bearer` scheme without regard to case, such as `bearer` and `BEARER`.
 
 The relay distinguishes the wrapped form from the direct form by exact key match. The relay treats a request body as wrapped only when the JSON object has exactly the two keys `event_id` and `metadata`. The relay treats an object with additional or different keys as a direct live value payload.
+
+The relay keeps the JSON value of a payload, not its text. It sends the payload as compact JSON, and the keys of an object can come in a different order.
 
 ### Keep The Event Alive
 
@@ -413,7 +468,7 @@ Status codes:
 - `409` with error code `lease_expired` when the event holds no snapshot. Publish to bring the event back on air.
 - `429` when the per-event publish rate limit is exceeded. A keepalive shares this limit with a publish.
 
-The relay matches the `Bearer` scheme without regard to case, such as `bearer` and `BEARER`, as for a publish.
+The relay matches the `Bearer` scheme without regard to case, such as `bearer` and `BEARER`, as for a publish. The `401`, `403` and `404` answers have the error codes of a publish.
 
 A keepalive never restores a removed snapshot. Only a publish brings an event back on air.
 
@@ -441,9 +496,14 @@ Response:
 
 `renewed_at` is the time of the last publish or keepalive. `lease_expires_at` is `renewed_at` plus `LEASE_SECS`.
 
-Returns `404` when the event does not exist, the event has no published
-metadata yet, or the event lease is expired. See "The Lease" above. A
-reserved item that a restart restored has no metadata until its next publish.
+Status codes:
+
+- `200` with the snapshot.
+- `404` with error code `event_not_found` when the event does not exist.
+- `404` with error code `metadata_not_found` when the event exists but holds
+  no snapshot. The event has had no publish, or its lease is expired. See
+  "The Lease" above. A reserved item that a restart restored has no
+  snapshot until its next publish.
 
 The Socket.IO-compatible raw payload is also available at:
 
@@ -451,7 +511,7 @@ The Socket.IO-compatible raw payload is also available at:
 GET /v1/liveitems/{event_id}/remoteValue
 ```
 
-When the event exists but has no published metadata yet, this endpoint returns `200 OK` with `{}` (mirrors Socket.IO's initial-emit behavior). It returns `404` only when the event itself does not exist. This route always follows the listener timeline (ADR 0004). See "The Listener Timeline" above.
+When the event exists but has no published metadata yet, this endpoint returns `200 OK` with `{}`, as Socket.IO does at connect. It returns `404` with error code `event_not_found` only when the event does not exist. This route always follows the listener timeline (ADR 0004). See "The Listener Timeline" above.
 
 ### Subscribe With Socket.IO
 
@@ -679,7 +739,9 @@ Status codes:
   rate limit is exceeded.
 
 The relay examines the credential before the body. A body error does not come
-before a `401`, `403`, `404` or `409 event_not_reserved` answer. The relay
+before a `401`, `403`, `404` or `409 event_not_reserved` answer. Only a
+`Content-Length` header over the limit comes first. That request gets the
+plain text `413` before the relay examines the credential. The relay
 examines `artwork_missing` and the stored type last, after the rate limit.
 
 #### Read The Display State
@@ -949,12 +1011,14 @@ each cause:
   Socket.IO client reconnects automatically. On the reconnect, the relay sends
   the current payload again.
 - **The relay disconnects the client.** This occurs when the event is unknown
-  or was deleted. The relay sends `{}` first. The disconnect reason is
+  or was deleted. It also occurs above a listener-connection limit (ADR
+  0007). The relay sends `{}` first. The disconnect reason is
   `io server disconnect`. The Socket.IO client does not reconnect
   automatically.
 
-  The event is dead. The app must use the static `<podcast:value>` of the
-  live item.
+  The app must use the static `<podcast:value>` of the live item. To find
+  out if the event is dead, read `GET /v1/liveitems/<event_id>`. A `404`
+  with the error code `event_not_found` means that the event is dead.
 
 Do not use `socket.connect()` in a loop after `io server disconnect`. The
 relay answers each new connect for a dead event with `{}` and a disconnect.
@@ -1117,8 +1181,8 @@ The relay reads configuration from environment variables.
 | `MAX_ACTIVE_EVENTS` | `1000` | Maximum number of live items kept in memory. |
 | `MAX_SSE_CONNECTIONS` | `1000` | Maximum concurrent SSE streams. |
 | `EVENT_TTL_SECS` | `86400` | Time before inactive events expire. A reserved item does not expire. |
-| `MAX_CREATES_PER_SEC` | `50` | Global cap on `POST /v1/liveitems` per second. Returns 429 when exceeded. |
-| `MAX_PUBLISHES_PER_EVENT_PER_SEC` | `20` | Per-event cap on metadata publishes per second. Keepalives, display publishes and image uploads use the same cap. Returns 429 when exceeded. |
+| `MAX_CREATES_PER_SEC` | `50` | Global cap on `POST /v1/liveitems` per second. Returns 429 when exceeded. A value of 0 turns this limit off. |
+| `MAX_PUBLISHES_PER_EVENT_PER_SEC` | `20` | Per-event cap on metadata publishes per second. Keepalives, display publishes and image uploads use the same cap. Returns 429 when exceeded. A value of 0 turns this limit off. |
 | `LEASE_SECS` | `90` | Lease duration for an event. Must be from 10 to 86400. See "The Lease" above. |
 | `ADMIN_TOKEN` | not set | The operator credential for the reserve, list and delete routes of reserved items. Its minimum length is 16 bytes. When the operator does not set it, these routes answer `404` and the relay opens no state file. |
 | `STATE_FILE` | `/var/lib/musicindex-live-relay/reserved-items.sqlite3` | The SQLite file for reserved items. The relay opens it and restores the reserved items only when the operator sets `ADMIN_TOKEN`. The parent directory must exist and be writable. |
@@ -1270,13 +1334,11 @@ The unit runs `/usr/bin/musicindex-live-relay` as the user `musicindex-live-rela
 
 For an install with no package, copy the binary to `/usr/bin/` and the unit to `/etc/systemd/system/`. Copy `packaging/sysusers.d/musicindex-live-relay.conf` to `/etc/sysusers.d/` and run `sudo systemd-sysusers` to make the user. Five failed starts in 300 seconds stop the restart loop, and systemd marks the unit `failed`. A corrupt state file causes this. `docs/runbooks/reserved-live-items.md` gives the recovery.
 
-The relay serves HTTP/1.1 only (ADR 0008). It closes a connection that does not send a full set of request headers in `HEADER_READ_TIMEOUT_SECS` seconds. The same timeout closes an idle keep-alive connection, one that waits with no new request after a response.
+### Behind A Reverse Proxy
 
-A route that reads a request body can answer `408` with the error code `request_body_timeout` (ADR 0008). The relay sends it when the body does not complete in `BODY_READ_TIMEOUT_SECS` seconds after its head. The relay then closes the connection. A slow flow of bytes does not extend this deadline. A route that reads no body is not affected. A broadcaster on a slow uplink raises `BODY_READ_TIMEOUT_SECS`.
+The operator can expose the relay directly or behind a reverse proxy that preserves the service routes. On `api.musicindex.org`, the relay is the service `live-relay` of a Docker Compose stack, behind nginx. `docs/runbooks/reserved-live-items.md`, section "The Docker Compose Form", gives the operator procedures of that form. Mount a volume at `/var/lib/musicindex-live-relay` to keep the reserved items, and set `TRUSTED_PROXIES` as "The Client Address" above tells.
 
-Behind nginx with request buffering on, as in the example above, nginx holds a slow body. The relay then never sees it, so the broadcaster does not get this `408`.
-
-The operator can expose the relay directly or behind a reverse proxy that preserves the service routes. MusicIndex currently deploys it behind nginx at `api.musicindex.org`. That deployment uses:
+The nginx example below sends the relay routes to `127.0.0.1:8018`. That address is correct for the systemd unit, and for a container port that the host publishes on its loopback address. The routes are:
 
 - `/v1/liveitems` proxies to `127.0.0.1:8018`.
 - `/v1/liveitems/` proxies to `127.0.0.1:8018`.
@@ -1329,7 +1391,7 @@ location ^~ /v1/liveitems/ {
 
 The `proxy_pass` target intentionally has no trailing slash so nginx preserves the relay paths when forwarding to the service.
 
-If nginx returns `502 Bad Gateway` for `/v1/liveitems`, nginx is matching the route but cannot reach the relay on `127.0.0.1:8018`. Check the service on the host:
+If nginx returns `502 Bad Gateway` for `/v1/liveitems`, nginx is matching the route but cannot reach the relay on `127.0.0.1:8018`. For the systemd unit, check the service on the host:
 
 ```sh
 sudo systemctl status musicindex-live-relay --no-pager
@@ -1348,3 +1410,11 @@ sudo systemctl reload nginx
 curl -i https://api.musicindex.org/v1/liveitems/health
 curl -i -X POST https://api.musicindex.org/v1/liveitems
 ```
+
+### Timeouts
+
+The relay serves HTTP/1.1 only (ADR 0008). It closes a connection that does not send a full set of request headers in `HEADER_READ_TIMEOUT_SECS` seconds. The same timeout closes an idle keep-alive connection, one that waits with no new request after a response.
+
+A route that reads a request body can answer `408` with the error code `request_body_timeout` (ADR 0008). The relay sends it when the body does not complete in `BODY_READ_TIMEOUT_SECS` seconds after its head. The relay then closes the connection. A slow flow of bytes does not extend this deadline. A route that reads no body is not affected. A broadcaster on a slow uplink raises `BODY_READ_TIMEOUT_SECS`.
+
+Behind nginx with request buffering on, as in the example of "Behind A Reverse Proxy" above, nginx holds a slow body. The relay then never sees it, so the broadcaster does not get this `408`.
