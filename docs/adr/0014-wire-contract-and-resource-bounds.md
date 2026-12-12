@@ -94,7 +94,7 @@ makes it apply to each subsequent route.
 
 | Rule | Guard |
 |---|---|
-| R-WIRE-1 | `tests/api.rs` `direct_payload_with_event_id_and_metadata_keys_is_not_misparsed_as_wrapped`, `src/lib.rs` `direct_payload_with_event_id_and_metadata_keys_is_treated_as_direct` |
+| R-WIRE-1 | `tests/api.rs` `direct_payload_with_event_id_and_metadata_keys_is_not_misparsed_as_wrapped` and `non_object_publish_payload_returns_400_without_changing_remote_value`, `src/lib.rs` `direct_payload_with_event_id_and_metadata_keys_is_treated_as_direct` |
 | R-WIRE-2 | `tests/api.rs` `direct_remote_value_publish_is_accepted_and_returned_raw` |
 | R-WIRE-3 | `tests/api.rs` `create_event` reads each create response field. The route tests assert the status codes. Manual check for a new route or field: the last review of the diff. |
 | R-WIRE-4 | `tests/api.rs` `unknown_event_id_returns_404` |

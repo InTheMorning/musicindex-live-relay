@@ -315,6 +315,74 @@ async fn create_accepts_trailing_slash() {
 }
 
 #[tokio::test]
+async fn create_rate_limit_returns_429() {
+    let mut config = AppConfig::for_tests();
+    config.max_creates_per_sec = 1;
+    let (router, _, _) = test_app_with(config);
+
+    let first = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/liveitems")
+                .body(Body::empty())
+                .expect("first create request"),
+        )
+        .await
+        .expect("first create response");
+    assert_eq!(first.status(), StatusCode::OK);
+
+    let second = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/liveitems")
+                .body(Body::empty())
+                .expect("second create request"),
+        )
+        .await
+        .expect("second create response");
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    let error: Value = read_json(second).await;
+    assert_eq!(error, json!({"error": "create_rate_limited"}));
+}
+
+#[tokio::test]
+async fn active_event_limit_returns_503() {
+    let mut config = AppConfig::for_tests();
+    config.max_active_events = 1;
+    let (router, _, _) = test_app_with(config);
+
+    let first = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/liveitems")
+                .body(Body::empty())
+                .expect("first create request"),
+        )
+        .await
+        .expect("first create response");
+    assert_eq!(first.status(), StatusCode::OK);
+
+    let second = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/liveitems")
+                .body(Body::empty())
+                .expect("second create request"),
+        )
+        .await
+        .expect("second create response");
+    assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let error: Value = read_json(second).await;
+    assert_eq!(error["error"], "max_active_events_reached");
+}
+
+#[tokio::test]
 async fn publish_without_bearer_token_returns_401() {
     let router = test_app();
     let created = create_event(router.clone()).await;
@@ -421,6 +489,104 @@ async fn remote_value_returns_empty_object_before_first_publish() {
 }
 
 #[tokio::test]
+async fn wrapped_publish_validates_event_id() {
+    let router = test_app();
+    let created = create_event(router.clone()).await;
+
+    let response = publish(
+        router.clone(),
+        &created.event_id,
+        Some(&created.broadcaster_token),
+        json!({"event_id": "different-from-path", "metadata": {}}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error: Value = read_json(response).await;
+    assert_eq!(error["error"], "event_id_mismatch");
+
+    let response = publish(
+        router,
+        &created.event_id,
+        Some(&created.broadcaster_token),
+        json!({"event_id": 5, "metadata": {}}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error: Value = read_json(response).await;
+    assert_eq!(error["error"], "invalid_event_id");
+}
+
+#[tokio::test]
+async fn publish_without_content_type_returns_plain_text_415() {
+    let router = test_app();
+    let created = create_event(router.clone()).await;
+
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/liveitems/{}/metadata", created.event_id))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", created.broadcaster_token),
+                )
+                .body(Body::from(json!({"title": "Track"}).to_string()))
+                .expect("publish request"),
+        )
+        .await
+        .expect("publish response");
+
+    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read error body");
+    assert!(serde_json::from_slice::<Value>(&bytes).is_err());
+}
+
+#[tokio::test]
+async fn non_object_publish_payload_returns_400_without_changing_remote_value() {
+    let router = test_app();
+    let created = create_event(router.clone()).await;
+
+    for body in [json!([1]), json!("text"), json!(5), Value::Null] {
+        let response = publish(
+            router.clone(),
+            &created.event_id,
+            Some(&created.broadcaster_token),
+            body,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error: Value = read_json(response).await;
+        assert_eq!(error["error"], "invalid_payload");
+    }
+
+    let response = publish(
+        router.clone(),
+        &created.event_id,
+        Some(&created.broadcaster_token),
+        json!({"event_id": created.event_id, "metadata": [1]}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error: Value = read_json(response).await;
+    assert_eq!(error["error"], "invalid_payload");
+
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/liveitems/{}/remoteValue", created.event_id))
+                .body(Body::empty())
+                .expect("remoteValue request"),
+        )
+        .await
+        .expect("remoteValue response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = read_json(response).await;
+    assert_eq!(body, json!({}));
+}
+
+#[tokio::test]
 async fn publish_body_over_limit_returns_413() {
     let router = test_app();
     let created = create_event(router.clone()).await;
@@ -454,6 +620,10 @@ async fn publish_body_over_limit_returns_413() {
         .expect("oversized response");
 
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read error body");
+    assert!(serde_json::from_slice::<Value>(&bytes).is_err());
 }
 
 #[tokio::test]
@@ -465,7 +635,7 @@ async fn publish_whose_stored_text_is_over_the_body_limit_returns_413() {
     // (`1000000000000000.0`). The request is under the body limit, and
     // the stored text is over it (ADR 0016 R-PAYLOAD-6).
     let count = 13_000;
-    let body = format!("[{}]", vec!["1e15"; count].join(","));
+    let body = format!(r#"{{"x":[{}]}}"#, vec!["1e15"; count].join(","));
     assert!(body.len() < 64 * 1024);
 
     let response = router

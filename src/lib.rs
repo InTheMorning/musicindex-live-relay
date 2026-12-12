@@ -2948,9 +2948,21 @@ impl PublishMetadataRequest {
                 .as_object_mut()
                 .and_then(|m| m.remove("metadata"))
                 .expect("metadata key present");
-            return Ok(metadata);
+            return require_object(metadata);
         }
-        Ok(self.0)
+        require_object(self.0)
+    }
+}
+
+/// Refuses a live value that is not a JSON object (ADR 0014 R-WIRE-1).
+///
+/// A listener app reads `value.destinations` from an object. An array, a
+/// string, a number or `null` would replace the value block with nothing.
+fn require_object(metadata: Value) -> Result<Value, ApiError> {
+    if metadata.is_object() {
+        Ok(metadata)
+    } else {
+        Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_payload"))
     }
 }
 

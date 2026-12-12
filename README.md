@@ -423,6 +423,7 @@ Status codes:
 - `200` when the relay accepts the publish.
 - `400` with error code `event_id_mismatch` when the path and body event IDs differ. The error code is `invalid_event_id` when the body `event_id` is not a string.
 - `400` with a plain text body when the body is not correct JSON. See "Error Bodies" above.
+- `400` with error code `invalid_payload` when the live value is not a JSON object. This applies to a direct payload, and to the `metadata` value of a wrapped body.
 - `400` with error code `invalid_listener_delay` when the `Listener-Delay-Secs` value is not a whole number from 0 to `MAX_LISTENER_DELAY_SECS`.
 - `400` with the same error code when the request sends `Listener-Delay-Secs` more than one time.
 - `401` with error code `missing_bearer_token`, `invalid_bearer_token` or `invalid_authorization_header` when the bearer token is missing or malformed.
@@ -436,7 +437,7 @@ Status codes:
 
 The relay matches the `Bearer` scheme without regard to case, such as `bearer` and `BEARER`.
 
-The relay distinguishes the wrapped form from the direct form by exact key match. The relay treats a request body as wrapped only when the JSON object has exactly the two keys `event_id` and `metadata`. The relay treats an object with additional or different keys as a direct live value payload.
+The relay distinguishes the wrapped form from the direct form by exact key match. The relay treats a request body as wrapped only when the JSON object has exactly the two keys `event_id` and `metadata`. The relay treats an object with additional or different keys as a direct live value payload. The live value is always a JSON object.
 
 The relay keeps the JSON value of a payload, not its text. It sends the payload as compact JSON, and the keys of an object can come in a different order.
 

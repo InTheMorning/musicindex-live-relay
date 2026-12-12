@@ -37,7 +37,8 @@ reads snapshots, and sends no payloads.
 
 A body with exactly the keys `event_id` and `metadata` is the wrapped form. Any
 other object is a direct live value payload, and the relay passes it through
-without interpretation.
+without interpretation. A live value that is not an object gets
+`400 invalid_payload`.
 
 Listener apps find payment splits in `value.destinations` of the payload.
 For a wrapped body, the relay removes the wrapper and sends only the
@@ -336,10 +337,9 @@ such as the ICY sync of the private app, need the instant routes.
 `GET /remoteValue` gives the value that listeners have now.
 `GET /metadata` gives the newest publish.
 
-Publisher ADR 0011 moves the delay from the publisher to the relay. If a
-publisher also holds each payload for the delay, the delay applies two
-times. A measurement of the real delay is still necessary to select a good
-value.
+Publisher ADR 0011 moves the delay from the publisher to the relay. The
+publisher sends each payload immediately, with `Listener-Delay-Secs`. A
+measurement of the real delay is still necessary to select a good value.
 
 ## References
 

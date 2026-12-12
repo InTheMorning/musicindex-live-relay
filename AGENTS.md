@@ -155,8 +155,10 @@ Each rule names its owner. A rule marked "Advisory" has no owning decision.
 ### 1. The Wire Format Is A Public Contract
 
 - A body with exactly the keys `event_id` and `metadata` is wrapped. Each
-  other object is a direct payload (ADR 0014 R-WIRE-1, guard
-  `tests/api.rs` `direct_payload_with_event_id_and_metadata_keys_is_not_misparsed_as_wrapped`).
+  other object is a direct payload. A live value that is not an object gets
+  `400 invalid_payload` (ADR 0014 R-WIRE-1, guards `tests/api.rs`
+  `direct_payload_with_event_id_and_metadata_keys_is_not_misparsed_as_wrapped`
+  and `non_object_publish_payload_returns_400_without_changing_remote_value`).
   `musicindex-live-publisher` has a test that depends on this rule.
 - A direct payload passes through unchanged (ADR 0014 R-WIRE-2, guard
   `tests/api.rs` `direct_remote_value_publish_is_accepted_and_returned_raw`).
