@@ -686,6 +686,8 @@ struct RelayStateInner {
     /// hourly TTL reaper ([`RelayState::sweep_client_limits`]) is a second
     /// safety net.
     client_limits: Mutex<ClientLimits>,
+    /// Grant IDs for delete retries at the next sweep (ADR 0017 R-GRANT-3).
+    grant_delete_retries: tokio::sync::Mutex<HashSet<String>>,
 }
 
 /// The identity half and the live half of each event.
@@ -738,9 +740,10 @@ impl RelayState {
 
     /// Makes the relay state with an injected time source.
     ///
-    /// A restored item gets new live state at the current time: the stored
-    /// token hash, no snapshot, an empty replay buffer, and `seq` at zero
-    /// (ADR 0001). It is not on air until the next publish.
+    /// A restored item with a last grant sender gets its grant end block (ADR 0017 R-GRANT-6).
+    /// Other restored items have no snapshot.
+    /// The end block gets a new lease and `seq` 1.
+    /// A startup cleanup error stops the relay (ADR 0017 R-GRANT-6).
     ///
     /// # Errors
     ///
@@ -761,7 +764,8 @@ impl RelayState {
             }
             let restored = store.load()?;
             let now = clock();
-            let mut grants: Vec<_> = store.load_grants().grants.into_values().collect();
+            let loaded = store.load_grants();
+            let mut grants: Vec<_> = loaded.grants.into_values().collect();
             grants.sort_by(|a, b| (a.issued_at, &a.grant_id).cmp(&(b.issued_at, &b.grant_id)));
             for event in &restored {
                 live.insert(event.event_id.clone(), Arc::new(LiveEventState::new(now)));
@@ -789,6 +793,32 @@ impl RelayState {
                         });
                 }
             }
+            // Send the end block before expired grants leave memory (ADR 0017 R-GRANT-6).
+            for (event_id, grant_id) in loaded.last_grant_senders {
+                if let Some(event) = live.get_mut(&event_id) {
+                    let event = Arc::get_mut(event).expect("startup owns the event");
+                    if let Some(grant) = event
+                        .grants
+                        .get_mut()
+                        .grants
+                        .iter()
+                        .find(|g| g.grant_id == grant_id)
+                    {
+                        let inner = event.inner.get_mut();
+                        inner.serve_end_block(&event_id, &grant.end_block, now);
+                        inner.listener_value = Arc::clone(&grant.end_block);
+                    }
+                }
+            }
+            store.finish_startup(now)?;
+            for event in live.values_mut() {
+                Arc::get_mut(event)
+                    .expect("startup owns the event")
+                    .grants
+                    .get_mut()
+                    .grants
+                    .retain(|grant| !grant.ended(now));
+            }
             // Log the path and the count only. No identifier and no hash.
             tracing::info!(
                 state_file = %config.state_file.display(),
@@ -809,6 +839,7 @@ impl RelayState {
                 clock,
                 socketio_connections: AtomicUsize::new(0),
                 client_limits: Mutex::new(ClientLimits::new()),
+                grant_delete_retries: tokio::sync::Mutex::new(HashSet::new()),
             }),
         })
     }
@@ -1088,10 +1119,161 @@ impl RelayState {
         .await
         .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "store_unavailable"))?;
         result?;
-        grants.grants.remove(index);
+        drop(_events);
+        let grant = grants.grants.remove(index);
+        let end = self.end_grant(event_id, &event, &grant, now).await;
+        let served = end.served;
+        drop(grants);
+        self.send_grant_end(event_id, &event, end).await;
         Ok(
-            json!({"event_id": event_id, "grant_id": grant_id, "revoked": true, "end_block_served": false}),
+            json!({"event_id": event_id, "grant_id": grant_id, "revoked": true, "end_block_served": served}),
         )
+    }
+
+    /// Runs a state file write with an owned table guard (ADR 0017 R-GRANT-6).
+    async fn grant_store_write<T: Send + 'static>(
+        &self,
+        write: impl FnOnce(&mut dyn EventStore) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, ApiError> {
+        let mut events = Arc::clone(&self.inner.events).write_owned().await;
+        tokio::task::spawn_blocking(move || write(events.store.as_mut()))
+            .await
+            .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "store_unavailable"))?
+            .map_err(ApiError::from)
+    }
+
+    /// Writes the last grant sender while the caller holds `listener_order` (ADR 0017 R-GRANT-6).
+    async fn write_last_grant_sender(
+        &self,
+        event_id: &str,
+        sender: Option<String>,
+    ) -> Result<(), ApiError> {
+        let id = event_id.to_string();
+        self.grant_store_write(move |store| store.set_last_grant_sender(&id, sender.as_deref()))
+            .await
+    }
+
+    /// Clears the durable sender and lets live updates continue after a write error (ADR 0017 R-GRANT-6).
+    async fn clear_last_grant_sender(&self, event_id: &str) {
+        if let Err(error) = self.write_last_grant_sender(event_id, None).await {
+            tracing::warn!(%event_id, ?error, "last grant sender clear failed");
+        }
+    }
+
+    /// Ends a removed grant while the caller holds its grant write lock (ADR 0017 R-GRANT-3 and R-GRANT-4).
+    /// The caller releases the grant lock before it sends the returned updates.
+    async fn end_grant<'a>(
+        &self,
+        event_id: &str,
+        event: &'a LiveEventState,
+        grant: &EventGrant,
+        now: u64,
+    ) -> GrantEnd<'a> {
+        let listener_order = event.listener_order.lock().await;
+        let served = event.inner.read().await.last_sender.as_ref()
+            == Some(&Sender::Grant(grant.grant_id.clone()));
+        let listener_emit = if served {
+            self.clear_last_grant_sender(event_id).await;
+            let mut inner = event.inner.write().await;
+            let seq = inner.serve_end_block(event_id, &grant.end_block, now);
+            let emit = inner.apply_listener_update(
+                &self.inner.config,
+                now,
+                event.listener_delay_secs(),
+                Arc::clone(&grant.end_block),
+                true,
+            );
+            drop(inner);
+            let _ = event.sender.send(seq);
+            emit
+        } else {
+            None
+        };
+        let display_update = {
+            let mut display = event.display.write().await;
+            if display.sender.as_ref() == Some(&Sender::Grant(grant.grant_id.clone())) {
+                display.sender = Some(Sender::Relay);
+                Some(display.apply(null_display_state()))
+            } else {
+                None
+            }
+        };
+        GrantEnd {
+            listener_order,
+            served,
+            listener_emit,
+            display_update,
+        }
+    }
+
+    /// Sends grant end updates after the grant lock is released (ADR 0017 R-GRANT-4).
+    async fn send_grant_end(&self, event_id: &str, event: &LiveEventState, end: GrantEnd<'_>) {
+        if let Some(value) = end.listener_emit {
+            self.emit_socket_remote_value(event_id, &value).await;
+        }
+        drop(end.listener_order);
+        if let Some(update) = end.display_update {
+            let _ = event.display_sender.send(update);
+        }
+    }
+
+    /// Ends expired grants and retries deletes that did not complete (ADR 0017 R-GRANT-3).
+    /// An expired grant token cannot change the event.
+    pub async fn end_expired_grants(&self) -> usize {
+        let now = self.now();
+        let mut retries = self.inner.grant_delete_retries.lock().await;
+        for id in retries.clone() {
+            let retry_id = id.clone();
+            match self
+                .grant_store_write(move |store| store.delete_grant(&retry_id))
+                .await
+            {
+                Ok(_) => {
+                    retries.remove(&id);
+                }
+                Err(error) => tracing::warn!(grant_id = %id, ?error, "grant delete retry failed"),
+            }
+        }
+        drop(retries);
+        let candidates: Vec<_> = {
+            let events = self.inner.events.read().await;
+            events
+                .store
+                .list_ids()
+                .into_iter()
+                .filter_map(|id| {
+                    (events.store.get(&id)?.class == EventClass::Reserved)
+                        .then(|| events.live.get(&id).cloned().map(|event| (id, event)))?
+                })
+                .collect()
+        };
+        let mut ended = 0;
+        for (event_id, event) in candidates {
+            loop {
+                let mut grants = event.grants.write().await;
+                let Some(index) = grants.grants.iter().position(|grant| grant.ended(now)) else {
+                    break;
+                };
+                let grant = grants.grants.remove(index);
+                let id = grant.grant_id.clone();
+                if let Err(error) = self
+                    .grant_store_write(move |store| store.delete_grant(&id))
+                    .await
+                {
+                    tracing::warn!(grant_id = %grant.grant_id, ?error, "expired grant delete failed");
+                    self.inner
+                        .grant_delete_retries
+                        .lock()
+                        .await
+                        .insert(grant.grant_id.clone());
+                }
+                let end = self.end_grant(&event_id, &event, &grant, now).await;
+                drop(grants);
+                self.send_grant_end(&event_id, &event, end).await;
+                ended += 1;
+            }
+        }
+        ended
     }
 
     /// Returns the reserved items, oldest first (ADR 0001).
@@ -1246,7 +1428,7 @@ impl RelayState {
     ///
     /// Returns `404 event_not_found`, `403 invalid_token`,
     /// `400 invalid_listener_delay`, the error of `body`, or
-    /// `429 publish_rate_limited`.
+    /// `429 publish_rate_limited`, or `500 store_unavailable` (ADR 0017 R-GRANT-6).
     pub async fn publish_metadata(
         &self,
         event_id: &str,
@@ -1256,12 +1438,7 @@ impl RelayState {
     ) -> Result<PublishMetadataResponse, ApiError> {
         let (stored, event) = self.get_entry(event_id).await?;
         let grants = event.grants.read().await;
-        if matches!(
-            credential(&stored, &grants, &hash_token(token), self.now()),
-            Credential::None
-        ) {
-            return Err(ApiError::new(StatusCode::FORBIDDEN, "invalid_token"));
-        }
+        let sender = credential(&stored, &grants, &hash_token(token), self.now()).sender()?;
         let listener_delay_secs = listener_delay_secs?;
         let metadata: Arc<RawValue> = {
             let metadata = body.into_metadata(event_id)?;
@@ -1287,9 +1464,6 @@ impl RelayState {
                 "publish_rate_limited",
             ));
         }
-        event.touch(now);
-        event.renew_lease(now);
-        event.set_listener_delay_secs(listener_delay_secs);
 
         // Lock order (ADR 0004, payment safety): `listener_order`, then
         // `inner`. Taking `listener_order` before the snapshot write keeps
@@ -1298,6 +1472,23 @@ impl RelayState {
         // Socket.IO emit in step. This holds even with a concurrent lease
         // expiry, release sweep, or delete of this event.
         let listener_order = event.listener_order.lock().await;
+        // Write the sender before the live event changes (ADR 0017 R-GRANT-6).
+        let last_sender = event.inner.read().await.last_sender.clone();
+        if stored.class == EventClass::Reserved {
+            match &sender {
+                Sender::Grant(id) if last_sender.as_ref() != Some(&sender) => {
+                    self.write_last_grant_sender(event_id, Some(id.clone()))
+                        .await?;
+                }
+                Sender::Primary if matches!(last_sender, Some(Sender::Grant(_))) => {
+                    self.clear_last_grant_sender(event_id).await;
+                }
+                _ => {}
+            }
+        }
+        event.touch(now);
+        event.renew_lease(now);
+        event.set_listener_delay_secs(listener_delay_secs);
         let mut inner = event.inner.write().await;
         inner.seq += 1;
         let seq = inner.seq;
@@ -1310,14 +1501,21 @@ impl RelayState {
         };
 
         inner.latest = Some(snapshot.clone());
+        inner.last_sender = Some(sender);
         event.record_publish(now);
         inner.push_replay(snapshot.clone());
 
         let metadata = Arc::clone(&snapshot.metadata);
-        let listener_emit =
-            inner.apply_listener_update(&self.inner.config, now, listener_delay_secs, metadata);
+        let listener_emit = inner.apply_listener_update(
+            &self.inner.config,
+            now,
+            listener_delay_secs,
+            metadata,
+            false,
+        );
         drop(inner);
         let _ = event.sender.send(seq);
+        drop(grants);
         if let Some(value) = listener_emit {
             self.emit_socket_remote_value(event_id, &value).await;
         }
@@ -1448,8 +1646,10 @@ impl RelayState {
         // Renew while the read lock is held. `expire_leases` needs the write
         // lock to remove the snapshot, so it cannot remove it between this
         // check and the renewal.
+        // A keepalive does not renew a grant end block (ADR 0017 R-GRANT-4,
+        // R-GRANT-6): the sender must publish again.
         let inner = event.inner.read().await;
-        if inner.latest.is_none() {
+        if inner.latest.is_none() || inner.last_sender == Some(Sender::Relay) {
             return Err(ApiError::new(StatusCode::CONFLICT, "lease_expired"));
         }
         event.renew_lease(now);
@@ -1514,12 +1714,7 @@ impl RelayState {
     ) -> Result<PublishDisplayResponse, ApiError> {
         let (stored, event) = self.get_entry(event_id).await?;
         let grants = event.grants.read().await;
-        if matches!(
-            credential(&stored, &grants, &hash_token(token), self.now()),
-            Credential::None
-        ) {
-            return Err(ApiError::new(StatusCode::FORBIDDEN, "invalid_token"));
-        }
+        let sender = credential(&stored, &grants, &hash_token(token), self.now()).sender()?;
         if stored.class != EventClass::Reserved {
             return Err(ApiError::new(StatusCode::CONFLICT, "event_not_reserved"));
         }
@@ -1540,8 +1735,10 @@ impl RelayState {
         };
         let mut inner = event.display.write().await;
         let update = inner.publish(display, &listener_images)?;
+        inner.sender = Some(sender);
         drop(inner);
         let seq = update.seq;
+        drop(grants);
         let _ = event.display_sender.send(update);
 
         Ok(PublishDisplayResponse {
@@ -2111,6 +2308,7 @@ impl RelayState {
     /// and emits `{}` to the SSE and Socket.IO subscribers. An event with no
     /// snapshot is left as is. Expiry never removes the event itself and
     /// never changes its idle-TTL activity time.
+    /// A grant block first gets its end block with the next `seq` (ADR 0017 R-GRANT-4).
     ///
     /// A cleared lease also sets a display state that is not
     /// `{"track": null}` to `{"track": null}`, and sends it on
@@ -2144,13 +2342,12 @@ impl RelayState {
                 continue;
             }
 
-            // Lock order (ADR 0004, payment safety): `listener_order`,
-            // then `inner`.
+            // Acquire the grant lock first (ADR 0017 R-GRANT-3).
+            let grants = event.grants.read().await;
             let listener_order = event.listener_order.lock().await;
             let mut inner = event.inner.write().await;
-            // Check the lease again under the write lock. A publish renews the
-            // lease before it takes this lock, so a publish that arrived after
-            // the first check is visible here, and its snapshot stays.
+            // Examine the lease while `listener_order` and the write lock are held (ADR 0017 R-GRANT-6).
+            // The write lock also excludes a concurrent keepalive during the state file write.
             let renewed_at = event.renewed_at.load(Ordering::Relaxed);
             if now.saturating_sub(renewed_at) < lease_secs {
                 drop(inner);
@@ -2163,9 +2360,34 @@ impl RelayState {
                 // a display state and no payload, for example after a restart.
                 drop(inner);
                 drop(listener_order);
+                drop(grants);
                 self.clear_display_after_lease(&event, lease_secs, now)
                     .await;
                 continue;
+            }
+            let was_grant = matches!(inner.last_sender, Some(Sender::Grant(_)));
+            let end_block = match &inner.last_sender {
+                Some(Sender::Grant(id)) => grants
+                    .grants
+                    .iter()
+                    .find(|grant| &grant.grant_id == id)
+                    .map(|grant| Arc::clone(&grant.end_block)),
+                _ => None,
+            };
+            if was_grant {
+                self.clear_last_grant_sender(&event_id).await;
+            }
+            let mut end_emit = None;
+            let mut end_seq = None;
+            if let Some(value) = end_block {
+                end_seq = Some(inner.serve_end_block(&event_id, &value, now));
+                end_emit = inner.apply_listener_update(
+                    &self.inner.config,
+                    now,
+                    event.listener_delay_secs(),
+                    value,
+                    true,
+                );
             }
             inner.latest = None;
             inner.seq += 1;
@@ -2188,10 +2410,18 @@ impl RelayState {
                 now,
                 delay,
                 Arc::clone(&snapshot.metadata),
+                false,
             );
             drop(inner);
 
+            if let Some(seq) = end_seq {
+                let _ = event.sender.send(seq);
+            }
             let _ = event.sender.send(snapshot.seq);
+            drop(grants);
+            if let Some(value) = end_emit {
+                self.emit_socket_remote_value(&event_id, &value).await;
+            }
             if let Some(value) = listener_emit {
                 self.emit_socket_remote_value(&event_id, &value).await;
             }
@@ -2277,6 +2507,7 @@ impl RelayState {
     ///
     /// The caller holds no lock. This takes only the `display` lock, checks the
     /// lease again under it, and sends after it releases the lock.
+    /// A cleared display records the relay as its sender (ADR 0017 R-GRANT-4).
     async fn clear_display_after_lease(&self, event: &LiveEventState, lease_secs: u64, now: u64) {
         let mut display = event.display.write().await;
         let renewed_at = event.renewed_at.load(Ordering::Relaxed);
@@ -2284,6 +2515,7 @@ impl RelayState {
         let cleared = (ended && !display.state["track"].is_null())
             .then(|| display.apply(null_display_state()));
         if ended {
+            display.sender = Some(Sender::Relay);
             display.remove_images();
         }
         drop(display);
@@ -2464,6 +2696,32 @@ impl EventGrant {
     }
 }
 
+/// The sender of a block or display state (ADR 0017 R-GRANT-4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Sender {
+    Primary,
+    Grant(String),
+    Relay,
+}
+
+impl Credential {
+    fn sender(self) -> Result<Sender, ApiError> {
+        match self {
+            Self::Primary => Ok(Sender::Primary),
+            Self::Grant(id) => Ok(Sender::Grant(id)),
+            Self::None => Err(ApiError::new(StatusCode::FORBIDDEN, "invalid_token")),
+        }
+    }
+}
+
+/// Grant end updates with their listener lock (ADR 0017 R-GRANT-3 and R-GRANT-4).
+struct GrantEnd<'a> {
+    listener_order: tokio::sync::MutexGuard<'a, ()>,
+    served: bool,
+    listener_emit: Option<Arc<RawValue>>,
+    display_update: Option<DisplayUpdate>,
+}
+
 /// The matched credential of an event (ADR 0017 R-GRANT-8).
 #[derive(Debug)]
 enum Credential {
@@ -2530,8 +2788,8 @@ fn grant_slot(event: &LiveEventState, now: u64) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// The live half of an event. It is never stored. Only its grants are in
-/// the state file (ADR 0017 R-GRANT-6).
+/// The live half of an event. It is not stored.
+/// Its grants and last grant sender are in the state file (ADR 0017 R-GRANT-6).
 struct LiveEventState {
     /// The grant lock (ADR 0017 R-GRANT-3 item 5).
     /// Lock order: `grants`, `listener_order`, `inner`, then `display`.
@@ -2584,6 +2842,8 @@ struct LiveEventState {
 }
 
 struct LiveEventInner {
+    /// The sender of the last block, also after lease expiry (ADR 0017 R-GRANT-4).
+    last_sender: Option<Sender>,
     seq: u64,
     latest: Option<MetadataSnapshot>,
     replay: VecDeque<MetadataSnapshot>,
@@ -2595,8 +2855,8 @@ struct LiveEventInner {
     /// The updates that wait to reach the listener timeline, oldest first
     /// (ADR 0004 §The Pending Updates). Each release time is never earlier
     /// than the release time of the update before it, so the order of the
-    /// instant timeline is kept. It holds at most
-    /// `max_pending_listener_updates` updates.
+    /// instant timeline is kept. It holds at most `max_pending_listener_updates` updates.
+    /// One more update can follow an end block (ADR 0017 R-GRANT-4).
     pending_listener_updates: VecDeque<PendingListenerUpdate>,
 }
 
@@ -2608,9 +2868,26 @@ struct PendingListenerUpdate {
     release_at: u64,
     /// The live value of the update.
     value: Arc<RawValue>,
+    /// Keeps an end block when a bound prevents an append (ADR 0017 R-GRANT-4).
+    is_end_block: bool,
 }
 
 impl LiveEventInner {
+    /// Records a grant end block on the instant timeline (ADR 0017 R-GRANT-4).
+    fn serve_end_block(&mut self, event_id: &str, value: &Arc<RawValue>, now: u64) -> u64 {
+        self.seq += 1;
+        let snapshot = MetadataSnapshot {
+            event_id: event_id.to_string(),
+            seq: self.seq,
+            updated_at: format_timestamp(now),
+            metadata: Arc::clone(value),
+        };
+        self.latest = Some(snapshot.clone());
+        self.push_replay(snapshot);
+        self.last_sender = Some(Sender::Relay);
+        self.seq
+    }
+
     /// Adds a snapshot and removes oldest entries above the count or byte bound (ADR 0016 R-PAYLOAD-3).
     fn push_replay(&mut self, snapshot: MetadataSnapshot) {
         self.replay.push_back(snapshot);
@@ -2647,7 +2924,7 @@ impl LiveEventInner {
     /// Applies one update to the listener timeline (ADR 0004 §Two
     /// Timelines, §The Order On The Listener Timeline, §The Pending
     /// Updates). Only one function implements the publish rule. A publish
-    /// and a lease expiry call it, and nothing else does.
+    /// and a lease expiry call it. A grant end also calls it (ADR 0017 R-GRANT-4).
     ///
     /// With `delay` 0 and no pending update, this sets the listener value
     /// and returns it, so the caller emits it on Socket.IO. Else it
@@ -2657,6 +2934,7 @@ impl LiveEventInner {
     ///
     /// When a pending bound prevents an append, this update replaces the newest entry (ADR 0016 R-PAYLOAD-4).
     /// It keeps the greater release time of the two updates.
+    /// The newest pending end block stays, with the new update after it (ADR 0017 R-GRANT-4).
     ///
     /// The caller holds this event's `inner` write lock and its
     /// `listener_order` lock. It keeps holding `listener_order` through
@@ -2669,6 +2947,7 @@ impl LiveEventInner {
         now: u64,
         delay: u64,
         value: Arc<RawValue>,
+        is_end_block: bool,
     ) -> Option<Arc<RawValue>> {
         if delay == 0 && self.pending_listener_updates.is_empty() {
             // Fast path (ADR 0004 §Two Timelines): no delay and nothing
@@ -2692,11 +2971,19 @@ impl LiveEventInner {
             .map(|update| update.value.get().len())
             .sum();
         if self.pending_listener_updates.is_empty()
+            || self
+                .pending_listener_updates
+                .back()
+                .is_some_and(|update| update.is_end_block)
             || (self.pending_listener_updates.len() < config.max_pending_listener_updates
                 && pending_bytes + value.get().len() <= PENDING_LISTENER_MAX_BYTES)
         {
             self.pending_listener_updates
-                .push_back(PendingListenerUpdate { release_at, value });
+                .push_back(PendingListenerUpdate {
+                    release_at,
+                    value,
+                    is_end_block,
+                });
         } else {
             // A count or byte bound replaces the newest entry (ADR 0016 R-PAYLOAD-4).
             // The list holds one or more entries, and the greater release time stays.
@@ -2706,6 +2993,7 @@ impl LiveEventInner {
                 .expect("max_pending_listener_updates is at least 1");
             newest.release_at = release_at;
             newest.value = value;
+            newest.is_end_block = is_end_block;
         }
         None
     }
@@ -2718,6 +3006,8 @@ impl LiveEventInner {
 /// display state names a held image, the state change and the retention
 /// rule are one step for each other writer.
 struct DisplayInner {
+    /// The sender of the current display state (ADR 0017 R-GRANT-4).
+    sender: Option<Sender>,
     /// The sequence number of the display stream. It is separate from the
     /// `seq` of the live value.
     seq: u64,
@@ -2742,6 +3032,7 @@ impl DisplayInner {
         Self {
             seq: 0,
             state: null_display_state(),
+            sender: None,
             replay: VecDeque::with_capacity(REPLAY_CAPACITY),
             images: Vec::new(),
             previous_sha256: None,
@@ -2945,6 +3236,7 @@ impl LiveEventState {
             last_publish_at: Mutex::new(None),
             listener_delay_secs: AtomicU64::new(0),
             inner: RwLock::new(LiveEventInner {
+                last_sender: None,
                 seq: 0,
                 latest: None,
                 replay: VecDeque::with_capacity(REPLAY_CAPACITY),
@@ -3807,15 +4099,15 @@ pub fn spawn_cleanup_task(state: RelayState) -> tokio::task::JoinHandle<()> {
 /// Spawns the background task that expires leases and releases pending
 /// listener updates each second.
 ///
-/// The task calls [`RelayState::expire_leases`], then
-/// [`RelayState::release_listener_updates`] (ADR 0004), on a one-second tick
-/// for the life of the process.
+/// The task ends expired grants first (ADR 0017 R-GRANT-3).
+/// It then expires leases and releases listener updates (ADR 0004) on each tick.
 pub fn spawn_lease_task(state: RelayState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
 
         loop {
             ticker.tick().await;
+            state.end_expired_grants().await;
             let expired = state.expire_leases().await;
             if expired > 0 {
                 tracing::info!(expired, "expired live leases");
@@ -3852,7 +4144,7 @@ async fn issue_grant(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let token = bearer_token(&headers)?;
+    let token = bearer_token(&headers)?.to_owned();
     let body = body.map_err(|rejection| {
         if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
             ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large")
@@ -3860,10 +4152,9 @@ async fn issue_grant(
             ApiError::new(StatusCode::BAD_REQUEST, "invalid_body")
         }
     });
-    Ok((
-        StatusCode::CREATED,
-        Json(state.issue_grant(&event_id, token, body).await?),
-    ))
+    let grant =
+        run_to_completion(async move { state.issue_grant(&event_id, &token, body).await }).await?;
+    Ok((StatusCode::CREATED, Json(grant)))
 }
 
 /// Handles the grant list (ADR 0017 R-GRANT-1).
@@ -3882,8 +4173,11 @@ async fn revoke_grant(
     Path((event_id, grant_id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let token = bearer_token(&headers)?;
-    Ok(Json(state.revoke_grant(&event_id, &grant_id, token).await?))
+    let token = bearer_token(&headers)?.to_owned();
+    let revoked =
+        run_to_completion(async move { state.revoke_grant(&event_id, &grant_id, &token).await })
+            .await?;
+    Ok(Json(revoked))
 }
 
 /// Handles `POST /v1/liveitems/reserved`.
@@ -3934,14 +4228,34 @@ async fn publish_metadata(
     headers: HeaderMap,
     Json(body): Json<PublishMetadataRequest>,
 ) -> Result<Json<PublishMetadataResponse>, ApiError> {
-    let token = bearer_token(&headers)?;
+    let token = bearer_token(&headers)?.to_owned();
     let listener_delay_secs =
         parse_listener_delay_header(&headers, state.inner.config.max_listener_delay_secs);
-    Ok(Json(
+    let response = run_to_completion(async move {
         state
-            .publish_metadata(&event_id, token, listener_delay_secs, body)
-            .await?,
-    ))
+            .publish_metadata(&event_id, &token, listener_delay_secs, body)
+            .await
+    })
+    .await?;
+    Ok(Json(response))
+}
+
+/// Runs a handler body that writes the state file in its own task (ADR 0017
+/// R-GRANT-6). When a client closes the connection, axum drops the handler
+/// future. The task continues, so the store write and the change in memory
+/// stay the same.
+async fn run_to_completion<T: Send + 'static>(
+    work: impl Future<Output = Result<T, ApiError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    match tokio::spawn(work).await {
+        Ok(result) => result,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        // Only a runtime shutdown cancels the task.
+        Err(_) => Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "store_unavailable",
+        )),
+    }
 }
 
 /// Handles `GET /v1/liveitems/{event_id}`, the `uri` of the `musicindex`
@@ -4336,23 +4650,30 @@ fn register_socket_namespaces(io: SocketIo) {
                 return;
             };
 
-            // The initial emit reads the listener value through the same
-            // function as `GET /remoteValue` (ADR 0004 §Two Timelines), so
-            // a client that connects while an update waits gets the
-            // listener value, not the newest published payload.
-            let current = match state.listener_value(&event_id).await {
-                Ok(current) => current,
-                Err(_) => {
-                    refuse(&socket);
-                    return;
-                }
+            // The initial emit reads the listener value, the same as `GET
+            // /remoteValue` (ADR 0004 §Two Timelines), so a client that
+            // connects while an update waits gets the listener value, not
+            // the newest published payload. Each room emit holds
+            // `listener_order`, so holding it across the read, the join and
+            // this emit stops a room emit between them. Without it, the
+            // client can get the room value and then an older value.
+            let Ok(event) = state.get_event(&event_id).await else {
+                refuse(&socket);
+                return;
             };
-
+            let listener_order = event.listener_order.lock().await;
+            // A delete closes the event while it holds `listener_order`.
+            if *event.closed.borrow() {
+                drop(listener_order);
+                refuse(&socket);
+                return;
+            }
+            let current = Arc::clone(&event.inner.read().await.listener_value);
             socket.join(event_id.clone());
-
             if let Err(err) = socket.emit("remoteValue", &current) {
                 tracing::warn!(%event_id, ?err, "failed to emit initial Socket.IO remoteValue");
             }
+            drop(listener_order);
         },
     );
 }
@@ -4932,6 +5253,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pending_end_block_survives_the_count_bound_and_the_next_replacement() {
+        let event = LiveEventState::new(1);
+        let mut inner = event.inner.write().await;
+        let config = AppConfig {
+            max_pending_listener_updates: 2,
+            ..AppConfig::for_tests()
+        };
+        let block: Arc<RawValue> = serde_json::value::to_raw_value(&json!({"block": true}))
+            .unwrap()
+            .into();
+        let end: Arc<RawValue> = serde_json::value::to_raw_value(&json!({"dead": true}))
+            .unwrap()
+            .into();
+        let empty: Arc<RawValue> = serde_json::value::to_raw_value(&json!({})).unwrap().into();
+        inner.apply_listener_update(&config, 1, 10, Arc::clone(&block), false);
+        inner.apply_listener_update(&config, 2, 10, Arc::clone(&block), false);
+        inner.apply_listener_update(&config, 3, 10, Arc::clone(&end), true);
+        assert_eq!(inner.pending_listener_updates.len(), 2);
+        assert!(inner.pending_listener_updates.back().unwrap().is_end_block);
+        inner.apply_listener_update(&config, 4, 10, Arc::clone(&empty), false);
+        assert_eq!(
+            inner.pending_listener_updates.len(),
+            config.max_pending_listener_updates + 1
+        );
+        inner.apply_listener_update(&config, 5, 10, Arc::clone(&block), false);
+        assert_eq!(inner.pending_listener_updates.len(), 3);
+        let first = inner.pending_listener_updates.pop_front().unwrap();
+        let second = inner.pending_listener_updates.pop_front().unwrap();
+        let third = inner.pending_listener_updates.pop_front().unwrap();
+        assert!(Arc::ptr_eq(&first.value, &block));
+        assert!(Arc::ptr_eq(&second.value, &end));
+        assert!(second.is_end_block);
+        assert!(!third.is_end_block);
+        assert!(Arc::ptr_eq(&third.value, &block));
+        assert_eq!(
+            (first.release_at, second.release_at, third.release_at),
+            (11, 13, 15)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pending_end_block_survives_the_byte_bound() {
+        let event = LiveEventState::new(1);
+        let mut inner = event.inner.write().await;
+        let config = AppConfig::for_tests();
+        let block: Arc<RawValue> = serde_json::value::to_raw_value(
+            &json!({"text": "x".repeat(METADATA_BODY_LIMIT_BYTES - 11)}),
+        )
+        .unwrap()
+        .into();
+        let end: Arc<RawValue> = serde_json::value::to_raw_value(
+            &json!({"text": "x".repeat(GRANT_END_BLOCK_MAX_BYTES - 11)}),
+        )
+        .unwrap()
+        .into();
+        assert_eq!(block.get().len(), METADATA_BODY_LIMIT_BYTES);
+        assert_eq!(end.get().len(), GRANT_END_BLOCK_MAX_BYTES);
+        for _ in 0..4 {
+            inner.apply_listener_update(&config, 1, 10, Arc::clone(&block), false);
+        }
+        inner.apply_listener_update(&config, 2, 10, Arc::clone(&end), true);
+        assert_eq!(inner.pending_listener_updates.len(), 4);
+        inner.apply_listener_update(&config, 3, 10, Arc::clone(&block), false);
+        assert_eq!(inner.pending_listener_updates.len(), 5);
+        let bytes: usize = inner
+            .pending_listener_updates
+            .iter()
+            .map(|update| update.value.get().len())
+            .sum();
+        assert_eq!(
+            bytes,
+            PENDING_LISTENER_MAX_BYTES + GRANT_END_BLOCK_MAX_BYTES
+        );
+        assert!(inner.pending_listener_updates[3].is_end_block);
+        inner.apply_listener_update(&config, 4, 10, block, false);
+        assert_eq!(inner.pending_listener_updates.len(), 5);
+        assert!(inner.pending_listener_updates[3].is_end_block);
+        assert!(Arc::ptr_eq(&inner.pending_listener_updates[3].value, &end));
+    }
+
+    #[tokio::test]
     async fn pending_replacement_can_exceed_byte_cap_by_one_body() {
         let event = LiveEventState::new(1);
         let mut inner = event.inner.write().await;
@@ -4944,10 +5346,10 @@ mod tests {
             .expect("valid payload")
             .into();
         for _ in 0..4 {
-            inner.apply_listener_update(&config, 1, 30, Arc::clone(&first));
+            inner.apply_listener_update(&config, 1, 30, Arc::clone(&first), false);
         }
-        inner.apply_listener_update(&config, 1, 40, small);
-        inner.apply_listener_update(&config, 1, 20, Arc::clone(&first));
+        inner.apply_listener_update(&config, 1, 40, small, false);
+        inner.apply_listener_update(&config, 1, 20, Arc::clone(&first), false);
 
         let bytes: usize = inner
             .pending_listener_updates

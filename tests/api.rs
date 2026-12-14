@@ -7443,6 +7443,7 @@ mod grants {
         _dir: tempfile::TempDir,
         path: std::path::PathBuf,
         router: axum::Router,
+        state: RelayState,
         clock: Arc<AtomicU64>,
         event_id: String,
         primary: String,
@@ -7450,19 +7451,26 @@ mod grants {
 
     impl Fixture {
         async fn new(limit: usize) -> Self {
+            Self::configured(limit, |_| {}).await
+        }
+
+        async fn configured(limit: usize, configure: impl FnOnce(&mut AppConfig)) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("state.sqlite3");
-            let (router, state, clock) = test_app_with(AppConfig {
+            let mut config = AppConfig {
                 admin_token: Some(AdminToken::new(ADMIN)),
                 state_file: path.clone(),
                 max_grants_per_event: limit,
                 ..AppConfig::for_tests()
-            });
+            };
+            configure(&mut config);
+            let (router, state, clock) = test_app_with(config);
             let reserved = state.reserve_event(None).await.unwrap();
             Self {
                 _dir: dir,
                 path,
                 router,
+                state,
                 clock,
                 event_id: reserved.event_id,
                 primary: reserved.broadcaster_token,
@@ -7848,7 +7856,7 @@ mod grants {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             read_json::<Value>(response).await,
-            json!({"event_id": f.event_id, "grant_id": grant["grant_id"], "revoked": true, "end_block_served": false})
+            json!({"event_id": f.event_id, "grant_id": grant["grant_id"], "revoked": true, "end_block_served": true})
         );
         grant_writes(&f, token, StatusCode::FORBIDDEN).await;
         error(
@@ -7926,7 +7934,7 @@ mod grants {
     }
 
     #[tokio::test]
-    async fn startup_sorts_grants_keeps_expired_grants_and_refuses_invalid_json() {
+    async fn startup_sorts_grants_removes_expired_grants_and_refuses_invalid_json() {
         let mut f = Fixture::new(8).await;
         let first = f.issue_ok(valid()).await;
         let second = f.issue_ok(valid()).await;
@@ -7964,7 +7972,7 @@ mod grants {
         let count: i64 = connection
             .query_row("SELECT count(*) FROM grants", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(count, 3);
+        assert_eq!(count, 2);
         connection
             .execute(
                 "UPDATE grants SET end_block = '{' WHERE grant_id = ?1",
@@ -8029,5 +8037,522 @@ mod grants {
         use musicindex_live_relay::store::EventStore;
         store.load().unwrap();
         assert!(store.load_grants().grants.is_empty());
+    }
+
+    impl Fixture {
+        async fn get(&self, suffix: &str) -> Value {
+            let response = self.request("GET", suffix, None, "").await;
+            assert_eq!(response.status(), StatusCode::OK, "{suffix}");
+            read_json(response).await
+        }
+
+        async fn publish_ok(&self, token: &str, value: Value, delay: &str) -> Value {
+            let response = publish_with_listener_delay(
+                self.router.clone(),
+                &self.event_id,
+                Some(token),
+                &[delay],
+                value,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            read_json(response).await
+        }
+
+        async fn revoke(&self, grant: &Value) -> Value {
+            let response = self
+                .request(
+                    "DELETE",
+                    &format!("grants/{}", grant["grant_id"].as_str().unwrap()),
+                    Some(&self.primary),
+                    "",
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            read_json(response).await
+        }
+
+        async fn stream(&self, suffix: &str, after: &str) -> Body {
+            let response = self
+                .router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/v1/liveitems/{}/{suffix}", self.event_id))
+                        .header("Last-Event-ID", after)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            response.into_body()
+        }
+
+        fn sender(&self) -> Option<String> {
+            rusqlite::Connection::open(&self.path)
+                .unwrap()
+                .query_row(
+                    "SELECT last_grant_sender FROM live_items WHERE event_id = ?1",
+                    [&self.event_id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        }
+
+        fn sql(&self, sql: &str) {
+            rusqlite::Connection::open(&self.path)
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap();
+        }
+
+        fn grant_count(&self) -> i64 {
+            rusqlite::Connection::open(&self.path)
+                .unwrap()
+                .query_row("SELECT count(*) FROM grants", [], |row| row.get(0))
+                .unwrap()
+        }
+
+        fn reopen(&mut self) -> Result<(), musicindex_live_relay::store::StoreError> {
+            let clock = self.clock.clone();
+            let state = RelayState::try_with_clock(
+                AppConfig {
+                    admin_token: Some(AdminToken::new(ADMIN)),
+                    state_file: self.path.clone(),
+                    ..AppConfig::for_tests()
+                },
+                Arc::new(move || clock.load(Ordering::SeqCst)),
+            )?;
+            self.router = app(state.clone());
+            self.state = state;
+            Ok(())
+        }
+    }
+
+    fn assert_chunk(chunk: &str, seq: u64, value: &Value) {
+        assert!(
+            chunk.lines().any(|line| line == format!("id: {seq}")),
+            "{chunk}"
+        );
+        let data = chunk
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(data).unwrap(), *value);
+    }
+
+    #[tokio::test]
+    async fn revoke_serves_the_end_block_on_the_snapshot_sse_and_replay() {
+        let f = Fixture::new(8).await;
+        let grant = f.issue_ok(valid()).await;
+        f.publish_ok(
+            grant["token"].as_str().unwrap(),
+            json!({"title": "DJ"}),
+            "0",
+        )
+        .await;
+        let mut live = f.stream("events", "1").await;
+        f.clock.store(2, Ordering::SeqCst);
+        assert_eq!(f.revoke(&grant).await["end_block_served"], true);
+        let snapshot = f.get("metadata").await;
+        assert_eq!(snapshot["seq"], 2);
+        assert_eq!(snapshot["metadata"], valid()["end_block"]);
+        assert_eq!(snapshot["updated_at"], "1970-01-01T00:00:02Z");
+        assert_eq!(f.get("remoteValue").await, valid()["end_block"]);
+        assert_eq!(f.sender(), None);
+        assert_chunk(&next_sse_chunk(&mut live).await, 2, &valid()["end_block"]);
+        let mut replay = f.stream("events", "1").await;
+        assert_chunk(&next_sse_chunk(&mut replay).await, 2, &valid()["end_block"]);
+    }
+
+    #[tokio::test]
+    async fn revoke_leaves_a_primary_block_or_an_event_without_a_block_unchanged() {
+        for published in [false, true] {
+            let f = Fixture::new(8).await;
+            let grant = f.issue_ok(valid()).await;
+            if published {
+                f.publish_ok(&f.primary, json!({"primary": true}), "0")
+                    .await;
+            }
+            let before = f.get("remoteValue").await;
+            assert_eq!(f.revoke(&grant).await["end_block_served"], false);
+            assert_eq!(f.get("remoteValue").await, before);
+            if published {
+                assert_eq!(f.get("metadata").await["seq"], 1);
+            } else {
+                error(
+                    f.request("GET", "metadata", None, "").await,
+                    StatusCode::NOT_FOUND,
+                    "metadata_not_found",
+                )
+                .await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_grant_blocks_reach_listeners_before_the_end_block() {
+        let f = Fixture::new(8).await;
+        let grant = f.issue_ok(valid()).await;
+        let token = grant["token"].as_str().unwrap();
+        f.publish_ok(token, json!({"block": 1}), "10").await;
+        f.clock.store(2, Ordering::SeqCst);
+        f.publish_ok(token, json!({"block": 2}), "10").await;
+        f.clock.store(3, Ordering::SeqCst);
+        f.revoke(&grant).await;
+        assert_eq!(f.get("remoteValue").await, json!({}));
+        for (now, value) in [
+            (11, json!({"block": 1})),
+            (12, json!({"block": 2})),
+            (13, valid()["end_block"].clone()),
+        ] {
+            f.clock.store(now, Ordering::SeqCst);
+            assert_eq!(f.state.release_listener_updates().await, 1);
+            assert_eq!(f.get("remoteValue").await, value);
+        }
+    }
+
+    #[tokio::test]
+    async fn grant_lease_expiry_sends_the_end_block_then_empty_and_revoke_does_not_repeat_it() {
+        let f = Fixture::new(8).await;
+        let grant = f.issue_ok(valid()).await;
+        f.publish_ok(
+            grant["token"].as_str().unwrap(),
+            json!({"title": "DJ"}),
+            "0",
+        )
+        .await;
+        let mut live = f.stream("events", "1").await;
+        f.clock.store(91, Ordering::SeqCst);
+        assert_eq!(f.state.expire_leases().await, 1);
+        assert_chunk(&next_sse_chunk(&mut live).await, 2, &valid()["end_block"]);
+        assert_chunk(&next_sse_chunk(&mut live).await, 3, &json!({}));
+        assert_eq!(f.get("remoteValue").await, json!({}));
+        assert_eq!(f.sender(), None);
+        assert_eq!(f.revoke(&grant).await["end_block_served"], false);
+        let mut replay = f.stream("events", "1").await;
+        assert_chunk(&next_sse_chunk(&mut replay).await, 2, &valid()["end_block"]);
+        assert_chunk(&next_sse_chunk(&mut replay).await, 3, &json!({}));
+    }
+
+    #[tokio::test]
+    async fn a_full_pending_list_keeps_the_end_block_before_the_lease_clear() {
+        let f = Fixture::configured(8, |config| {
+            config.max_pending_listener_updates = 1;
+            config.lease = Duration::from_secs(10);
+        })
+        .await;
+        let grant = f.issue_ok(valid()).await;
+        f.publish_ok(
+            grant["token"].as_str().unwrap(),
+            json!({"title": "DJ"}),
+            "10",
+        )
+        .await;
+        f.clock.store(2, Ordering::SeqCst);
+        f.revoke(&grant).await;
+        f.clock.store(11, Ordering::SeqCst);
+        assert_eq!(f.state.expire_leases().await, 1);
+        assert_eq!(f.state.release_listener_updates().await, 0);
+        f.clock.store(12, Ordering::SeqCst);
+        assert_eq!(f.state.release_listener_updates().await, 1);
+        assert_eq!(f.get("remoteValue").await, valid()["end_block"]);
+        f.clock.store(21, Ordering::SeqCst);
+        assert_eq!(f.state.release_listener_updates().await, 1);
+        assert_eq!(f.get("remoteValue").await, json!({}));
+    }
+
+    #[tokio::test]
+    async fn revoke_clears_only_the_grant_display_and_keeps_images() {
+        for primary_display in [false, true] {
+            let f = Fixture::new(8).await;
+            let grant = f.issue_ok(valid()).await;
+            let token = grant["token"].as_str().unwrap();
+            let png = b"\x89PNG\r\n\x1a\nimage";
+            use sha2::{Digest, Sha256};
+            let digest = format!("{:x}", Sha256::digest(png));
+            let path = format!("artwork/{digest}");
+            assert_eq!(
+                f.request("PUT", &path, Some(token), png.to_vec())
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+            let display = json!({"track": {"artist": "DJ", "title": "Track", "artwork": {"sha256": digest, "mime": "image/png"}}});
+            let sender = if primary_display { &f.primary } else { token };
+            assert_eq!(
+                f.request("POST", "display", Some(sender), display.to_string())
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+            let before = f.get("display").await;
+            let mut live = f.stream("display/events", "1").await;
+            assert_eq!(f.revoke(&grant).await["end_block_served"], false);
+            if primary_display {
+                assert_eq!(f.get("display").await, before);
+            } else {
+                assert_eq!(f.get("display").await, json!({"seq": 2, "track": null}));
+                assert_chunk(&next_sse_chunk(&mut live).await, 2, &json!({"track": null}));
+            }
+            assert_eq!(
+                f.request("GET", &path, None, "").await.status(),
+                StatusCode::OK
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_expiry_sweep_ends_the_grant_at_its_end_time() {
+        let f = Fixture::new(8).await;
+        let grant = f
+            .issue_ok(json!({"label": "DJ", "expires_in_secs": 60, "end_block": {"dead": true}}))
+            .await;
+        f.publish_ok(
+            grant["token"].as_str().unwrap(),
+            json!({"title": "DJ"}),
+            "0",
+        )
+        .await;
+        f.clock.store(60, Ordering::SeqCst);
+        assert_eq!(f.state.end_expired_grants().await, 0);
+        f.clock.store(61, Ordering::SeqCst);
+        assert_eq!(f.state.end_expired_grants().await, 1);
+        assert_eq!(f.get("metadata").await["metadata"], valid()["end_block"]);
+        assert_eq!(f.get("metadata").await["seq"], 2);
+        assert!(f.list().await["grants"].as_array().unwrap().is_empty());
+        assert_eq!(f.grant_count(), 0);
+        assert_eq!(f.state.end_expired_grants().await, 0);
+        f.clock.store(91, Ordering::SeqCst);
+        assert_eq!(f.state.expire_leases().await, 1);
+    }
+
+    #[tokio::test]
+    async fn only_the_first_publish_of_a_grant_writes_the_sender() {
+        let f = Fixture::new(8).await;
+        let grant = f.issue_ok(valid()).await;
+        let token = grant["token"].as_str().unwrap();
+        f.publish_ok(token, json!({"block": 1}), "0").await;
+        assert_eq!(f.sender().as_deref(), grant["grant_id"].as_str());
+        f.sql("CREATE TRIGGER fail_sender BEFORE UPDATE OF last_grant_sender ON live_items BEGIN SELECT RAISE(ABORT, 'test failure'); END;");
+        f.publish_ok(token, json!({"block": 2}), "0").await;
+        assert_eq!(f.get("metadata").await["seq"], 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_grant_publish_preserves_live_state_and_the_lease() {
+        let f = Fixture::new(8).await;
+        let grant = f.issue_ok(valid()).await;
+        f.publish_ok(&f.primary, json!({"primary": true}), "0")
+            .await;
+        let before = f.get("metadata").await;
+        f.sql("CREATE TRIGGER fail_sender BEFORE UPDATE OF last_grant_sender ON live_items BEGIN SELECT RAISE(ABORT, 'test failure'); END;");
+        f.clock.store(50, Ordering::SeqCst);
+        error(
+            publish_with_listener_delay(
+                f.router.clone(),
+                &f.event_id,
+                Some(grant["token"].as_str().unwrap()),
+                &["10"],
+                json!({"title": "DJ"}),
+            )
+            .await,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "store_unavailable",
+        )
+        .await;
+        assert_eq!(f.get("metadata").await, before);
+        assert_eq!(f.get("remoteValue").await, json!({"primary": true}));
+        assert_eq!(f.sender(), None);
+        assert_eq!(f.state.listener_delay_secs(&f.event_id).await.unwrap(), 0);
+        assert_eq!(f.state.release_listener_updates().await, 0);
+        f.clock.store(91, Ordering::SeqCst);
+        assert_eq!(f.state.expire_leases().await, 1);
+        assert_eq!(f.get("remoteValue").await, json!({}));
+    }
+
+    #[tokio::test]
+    async fn a_primary_publish_clears_the_durable_grant_sender_and_prevents_a_startup_block() {
+        let mut f = Fixture::new(8).await;
+        let grant = f.issue_ok(valid()).await;
+        f.publish_ok(
+            grant["token"].as_str().unwrap(),
+            json!({"title": "DJ"}),
+            "0",
+        )
+        .await;
+        f.publish_ok(&f.primary, json!({"primary": true}), "0")
+            .await;
+        assert_eq!(f.sender(), None);
+        assert_eq!(f.revoke(&grant).await["end_block_served"], false);
+        assert_eq!(f.get("metadata").await["seq"], 2);
+        f.reopen().unwrap();
+        error(
+            f.request("GET", "metadata", None, "").await,
+            StatusCode::NOT_FOUND,
+            "metadata_not_found",
+        )
+        .await;
+        assert_eq!(f.get("remoteValue").await, json!({}));
+    }
+
+    #[tokio::test]
+    async fn keepalive_on_an_end_block_returns_409_until_a_publish() {
+        let mut f = Fixture::new(8).await;
+        let grant = f.issue_ok(valid()).await;
+        let token = grant["token"].as_str().unwrap();
+        f.publish_ok(token, json!({"title": "DJ"}), "0").await;
+        f.reopen().unwrap();
+        for sender in [token, f.primary.as_str()] {
+            let response = keepalive(f.router.clone(), &f.event_id, Some(sender)).await;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(read_json::<Value>(response).await["error"], "lease_expired");
+        }
+        f.publish_ok(token, json!({"title": "DJ"}), "0").await;
+        let response = keepalive(f.router.clone(), &f.event_id, Some(token)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        f.clock.store(2, Ordering::SeqCst);
+        f.revoke(&grant).await;
+        let primary = f.primary.clone();
+        let response = keepalive(f.router.clone(), &f.event_id, Some(&primary)).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(read_json::<Value>(response).await["error"], "lease_expired");
+    }
+
+    #[tokio::test]
+    async fn startup_serves_the_last_grant_end_block_with_a_new_lease_even_after_grant_expiry() {
+        for expired in [false, true] {
+            let mut f = Fixture::new(8).await;
+            let grant = f
+                .issue_ok(
+                    json!({"label": "DJ", "expires_in_secs": 60, "end_block": {"dead": true}}),
+                )
+                .await;
+            f.publish_ok(
+                grant["token"].as_str().unwrap(),
+                json!({"title": "DJ"}),
+                "10",
+            )
+            .await;
+            let now = if expired { 100 } else { 10 };
+            f.clock.store(now, Ordering::SeqCst);
+            f.reopen().unwrap();
+            let snapshot = f.get("metadata").await;
+            assert_eq!(snapshot["seq"], 1);
+            assert_eq!(snapshot["metadata"], valid()["end_block"]);
+            assert_eq!(
+                snapshot["updated_at"],
+                if expired {
+                    "1970-01-01T00:01:40Z"
+                } else {
+                    "1970-01-01T00:00:10Z"
+                }
+            );
+            assert_eq!(f.get("remoteValue").await, valid()["end_block"]);
+            let mut replay = f.stream("events", "0").await;
+            assert_chunk(&next_sse_chunk(&mut replay).await, 1, &valid()["end_block"]);
+            assert_eq!(f.sender(), None);
+            assert_eq!(f.grant_count(), if expired { 0 } else { 1 });
+            f.clock.store(now + 89, Ordering::SeqCst);
+            assert_eq!(f.state.expire_leases().await, 0);
+            f.clock.store(now + 90, Ordering::SeqCst);
+            assert_eq!(f.state.expire_leases().await, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_stops_when_the_grant_cleanup_fails() {
+        let mut f = Fixture::new(8).await;
+        let grant = f.issue_ok(valid()).await;
+        f.publish_ok(
+            grant["token"].as_str().unwrap(),
+            json!({"title": "DJ"}),
+            "0",
+        )
+        .await;
+        f.sql("CREATE TRIGGER fail_sender BEFORE UPDATE OF last_grant_sender ON live_items BEGIN SELECT RAISE(ABORT, 'test failure'); END;");
+        assert!(f.reopen().is_err());
+        assert_eq!(f.sender().as_deref(), grant["grant_id"].as_str());
+        f.sql("DROP TRIGGER fail_sender;");
+        f.reopen().unwrap();
+        assert_eq!(f.get("remoteValue").await, valid()["end_block"]);
+    }
+
+    #[tokio::test]
+    async fn failed_expiry_deletes_end_the_grant_in_memory_and_retry_later() {
+        let f = Fixture::new(8).await;
+        let grant = f
+            .issue_ok(json!({"label": "DJ", "expires_in_secs": 60, "end_block": {"dead": true}}))
+            .await;
+        let token = grant["token"].as_str().unwrap();
+        f.publish_ok(token, json!({"title": "DJ"}), "0").await;
+        f.sql("CREATE TRIGGER fail_delete BEFORE DELETE ON grants BEGIN SELECT RAISE(ABORT, 'test failure'); END;");
+        f.clock.store(61, Ordering::SeqCst);
+        assert_eq!(f.state.end_expired_grants().await, 1);
+        assert_eq!(f.get("remoteValue").await, valid()["end_block"]);
+        grant_writes(&f, token, StatusCode::FORBIDDEN).await;
+        assert_eq!(f.grant_count(), 1);
+        assert!(f.list().await["grants"].as_array().unwrap().is_empty());
+        assert_eq!(f.state.end_expired_grants().await, 0);
+        assert_eq!(f.grant_count(), 1);
+        f.sql("DROP TRIGGER fail_delete;");
+        assert_eq!(f.state.end_expired_grants().await, 0);
+        assert_eq!(f.grant_count(), 0);
+        assert_eq!(f.get("metadata").await["seq"], 2);
+    }
+
+    #[tokio::test]
+    async fn revoking_an_earlier_grant_preserves_the_current_grant_block() {
+        let f = Fixture::new(8).await;
+        let earlier = f.issue_ok(valid()).await;
+        let current = f
+            .issue_ok(json!({"label": "Next DJ", "end_block": {"next_dead": true}}))
+            .await;
+        f.publish_ok(earlier["token"].as_str().unwrap(), json!({"block": 1}), "0")
+            .await;
+        f.publish_ok(current["token"].as_str().unwrap(), json!({"block": 2}), "0")
+            .await;
+        assert_eq!(f.sender().as_deref(), current["grant_id"].as_str());
+        let before = f.get("metadata").await;
+        assert_eq!(f.revoke(&earlier).await["end_block_served"], false);
+        assert_eq!(f.get("metadata").await, before);
+        assert_eq!(f.get("remoteValue").await, json!({"block": 2}));
+        assert_eq!(f.sender().as_deref(), current["grant_id"].as_str());
+        assert_eq!(f.revoke(&current).await["end_block_served"], true);
+        assert_eq!(f.get("metadata").await["seq"], 3);
+        assert_eq!(f.get("remoteValue").await, json!({"next_dead": true}));
+    }
+
+    #[tokio::test]
+    async fn a_sender_clear_error_does_not_stop_a_primary_publish_or_a_lease_expiry() {
+        for primary_publish in [false, true] {
+            let mut f = Fixture::new(8).await;
+            let grant = f.issue_ok(valid()).await;
+            f.publish_ok(
+                grant["token"].as_str().unwrap(),
+                json!({"title": "DJ"}),
+                "0",
+            )
+            .await;
+            f.sql("CREATE TRIGGER fail_sender BEFORE UPDATE OF last_grant_sender ON live_items BEGIN SELECT RAISE(ABORT, 'test failure'); END;");
+            if primary_publish {
+                f.publish_ok(&f.primary, json!({"primary": true}), "0")
+                    .await;
+                assert_eq!(f.get("remoteValue").await, json!({"primary": true}));
+                assert_eq!(f.get("metadata").await["seq"], 2);
+            } else {
+                let mut live = f.stream("events", "1").await;
+                f.clock.store(91, Ordering::SeqCst);
+                assert_eq!(f.state.expire_leases().await, 1);
+                assert_chunk(&next_sse_chunk(&mut live).await, 2, &valid()["end_block"]);
+                assert_chunk(&next_sse_chunk(&mut live).await, 3, &json!({}));
+                assert_eq!(f.get("remoteValue").await, json!({}));
+            }
+            assert_eq!(f.sender().as_deref(), grant["grant_id"].as_str());
+            f.sql("DROP TRIGGER fail_sender;");
+            f.reopen().unwrap();
+            assert_eq!(f.get("remoteValue").await, valid()["end_block"]);
+        }
     }
 }

@@ -1,6 +1,6 @@
 # Grants Task 003: The End Block, The Sender Record And The Startup End Block
 
-Status: Ready - 2026-12-14.
+Status: Done - 2026-12-14.
 
 ADR 0017 governs this packet. Each criterion is mechanical. No criterion
 is visual.
@@ -241,3 +241,22 @@ tests in `tests/api.rs`. Put the unit tests of `apply_listener_update` in
   Delete each temporary file that you made at the end.
 - Report each point where the code differs from this packet or from
   ADR 0017.
+
+## Review Findings
+
+The main session applied these corrections after the review on 2026-12-14.
+
+- Operator choice: a keepalive gives `409 lease_expired` when the snapshot
+  is an end block. The end block does not renew the lease (R-GRANT-4 item
+  1), so the sender must publish again (R-GRANT-6 item 6).
+- Operator choice: the handlers of a publish, a grant issue and a grant
+  revoke run their work in a separate task. A client that closes the
+  connection cannot stop a write between the state file and memory. No
+  test covers this. The fault has no incident, and a test of it depends on
+  the time of the cancel.
+- Operator choice: a Socket.IO connect holds `listener_order` across the
+  read, the join and the first emit. Thus a room emit cannot come between
+  them. A connect to a deleted event gets the refusal.
+- Open: a grant issue reads the body before the credential checks, the
+  same as a display publish. A slow body can get `408` before `401`, `403`
+  or `404`. The body limit is 12 KiB.
