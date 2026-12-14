@@ -11,7 +11,8 @@ it.
 
 - Changes: ADR 0001 §Invariants, items "No payload, snapshot, or replay
   buffer reaches disk" and "A route that writes to durable storage needs the
-  admin credential". §R-GRANT-6 gives the new text.
+  admin credential", and §A Reserved Item Stores No Payload. §R-GRANT-6
+  gives the new text, and a restart can serve one end block.
 - Changes: ADR 0016 §The Bound For Each Event and R-PAYLOAD-4. §R-GRANT-7
   adds one row. §R-GRANT-4 keeps a pending end block.
 - Changes: ADR 0002 §Expiry. §R-GRANT-4 serves the end block before the
@@ -237,8 +238,9 @@ arrives.
    The end block of §R-GRANT-4 thus goes on the instant timeline at the
    first tick after the end time, after the waits for the locks of the
    event. If the state file delete of an ended grant fails, the relay still
-   ends the grant in memory. It tries the delete again at each tick, and
-   the startup deletes it (§R-GRANT-6).
+   ends the grant in memory. It tries the delete again at each tick. If the
+   delete does not occur before a stop, the startup deletes the grant
+   (§R-GRANT-6).
 5. Each event has a **grant lock**. This is a project term. Each request
    that changes an event takes the grant lock for read before its token
    check. It keeps the lock until its last change: the lease, the listener
@@ -260,7 +262,8 @@ arrives.
 The relay records the sender of the last block and the sender of the
 present display state. The last block is the latest snapshot, or the
 snapshot that a lease expiry removed when no block came after it. This
-record is in memory only, the same as the snapshot.
+record is in memory. The state file also keeps it when the sender is a
+grant (§R-GRANT-6).
 
 When a grant ends:
 
@@ -367,29 +370,74 @@ This rule changes ADR 0001 §Invariants.
   file to version 2 in one transaction. A build that reads only version 1
   refuses a version 2 file, so a rollback after the migration needs the
   backup of the state file (`docs/runbooks/reserved-live-items.md`).
-- At startup, the relay deletes each grant whose end time has passed. It
-  serves no end block for it, because a restart restores no snapshot
-  (ADR 0001).
-- A restart never restores the sender of a snapshot, because it never
-  restores the snapshot.
 - An issue writes the grant to the state file before the relay accepts the
   grant token. If the write fails, the issue gives `500 store_unavailable`
   and makes no grant.
 
-A limit that this record does not remove: a listener can get a block of a
-grant, and the relay then restarts before its end block. The listener then
-gets `{}`. A client that keeps the last block on `{}` then keeps the block
-of the DJ. Each block of each sender has this limit today (ADR 0001). The
-station publisher publishes again after the restart, and its block replaces
-the block of the DJ.
+#### The End Block At Startup
+
+Problem: a listener app gets a block of a grant, and then the relay
+restarts. The relay restores no snapshot (ADR 0001), so the app gets `{}`
+when it connects again. An app that keeps the last block on `{}` then keeps
+the block of the DJ. Nothing replaces it until a different sender
+publishes.
+
+Rule:
+
+1. The state file keeps the **last grant sender** of each reserved event.
+   This is a project term. It is the grant ID of the last block when a
+   grant sent that block, and `NULL` in each other condition. It is an ID,
+   not a payload.
+2. The relay writes it only when it changes:
+   - A publish of a grant whose ID is not the stored value writes the
+     grant ID before the relay accepts the block. If the write fails, the
+     publish gives `500 store_unavailable` and changes nothing. Only a
+     grant token can get this answer on a publish.
+   - A publish of the primary token, an end block and a lease expiry write
+     `NULL`. If that write fails, the relay logs a warning and continues.
+     The stored grant ID then gives one more end block at the next startup.
+     That block pays nobody, so the failure is safe.
+   - A DJ set thus writes to disk at its first block only, not at each
+     publish.
+3. The end of a grant deletes the grant and writes `NULL` in one
+   transaction.
+4. At startup, for each event with a last grant sender, the relay serves
+   the end block of that grant as the snapshot:
+   - The snapshot gets `seq` 1. The listener timeline gets it at once,
+     with no delay. The sender in memory is the relay.
+   - The lease starts at startup, so the end block stays for one lease
+     period. An app that connects again in that period gets the end block,
+     not `{}`.
+   - This occurs also when the end time of the grant passed while the
+     relay was stopped. The relay keeps such a grant until this step has
+     served its end block.
+5. After step 4, the relay deletes each grant whose end time has passed and
+   writes `NULL` for each event, in one transaction.
+6. If the grant is still live, its publisher gets `409 lease_expired` at
+   its next keepalive, or it publishes again. The publisher sends its last
+   block again after a `409` (musicindex-live-publisher `src/relay.rs`).
+   The block of the DJ then replaces the end block.
+
+The result: after a restart, an app never keeps a block of a grant. In the
+worst case, the listeners pay nobody for one keepalive interval. The
+delayed listener timeline does not survive a restart. Thus Socket.IO can
+get the end block before the listeners hear the end of the DJ audio. The
+payments then stop early, which is the safe direction.
+
+A limit that this record does not remove: a block of the primary token has
+the same restart problem (ADR 0001). The station publisher sends its block
+again after the `409` of its first keepalive. If no station publisher
+operates, an app keeps the old station block. A fix needs a dead block for
+each event, and a separate ADR.
 
 The new text of the two invariants of ADR 0001:
 
 - No snapshot and no replay buffer reaches disk. The end block of a grant
-  is the only payload in the state file. The relay never serves it at
-  startup. It serves it only at the end of its grant, or at a lease expiry,
-  when that grant sent the last block. Thus a stored end block never
-  becomes a snapshot from a time before the restart.
+  is the only payload in the state file. A restart restores no snapshot,
+  with one exception: it serves the end block of the last grant sender
+  (§The End Block At Startup). An end block pays nobody, so a stored end
+  block cannot make a stale payment to an artist. The publisher builds the
+  end block, and it owns that condition (§R-GRANT-4).
 - A route that writes to durable storage needs the admin credential, or
   the primary token of a reserved event. The admin credential makes each
   primary token, and `MAX_RESERVED_ITEMS` and `MAX_GRANTS_PER_EVENT` bound
@@ -459,8 +507,9 @@ to R-GRANT-3 is given as the request says.
     `{}`. The request asked for the end block at the end of the grant only.
 11. The relay does not make sure that the end block pays nobody. The
     publisher owns that check (publisher ADR 0051 R-GRANT-3 item 4).
-12. A restart before the end block reaches a listener leaves the limit of
-    §R-GRANT-6. The relay cannot remove it without a stored snapshot.
+12. Added: a restart serves the end block of the last grant sender for one
+    lease period (§The End Block At Startup). A grant publish that changes
+    the stored sender can give `500 store_unavailable`.
 13. The grant routes have their own rate limit, with
     `429 grant_rate_limited`. Thus a grant token cannot use the publish
     slots to stop a revoke.
@@ -480,7 +529,8 @@ to R-GRANT-3 is given as the request says.
   revoke.
 - The end of a grant changes only a snapshot or a display state that the
   grant sent.
-- A restart never serves an end block.
+- At startup, the relay serves no payload other than the end block of the
+  last grant sender.
 
 ## Guards
 
@@ -492,7 +542,7 @@ to R-GRANT-3 is given as the request says.
 | R-GRANT-4 | A test: a revoke replaces a grant snapshot with the end block, with the next `seq`. A test with a delay: the end block reaches the listener timeline after the pending grant blocks. A test with a full pending list: a lease expiry after the end block does not remove the end block. A test: a lease expiry of a grant block serves the end block and then `{}`. A test: a revoke does not change a snapshot of the primary token. A test: the display state of the grant becomes `{"track": null}`, and the images stay. |
 | R-GRANT-1 rate limit | A test: a grant token uses all the publish slots, and a revoke in the same second gives `200`. |
 | R-GRANT-5 | A test: an issue with an unknown key gets `400 invalid_grant`. |
-| R-GRANT-6 | A store test: a grant survives a reopen of the state file, and a grant with a past end time is gone after it. A test: the state file holds no grant token. A test: a version 1 file migrates to version 2. |
+| R-GRANT-6 | A store test: a grant survives a reopen of the state file, and a grant with a past end time is gone after it. A test: the state file holds no grant token. A test: a version 1 file migrates to version 2. A test: the first grant publish writes the last grant sender, and the next grant publish does not write. A test: after a reopen with a last grant sender, the snapshot is the end block, with a new lease, also when the grant ended while the relay was stopped. A test with a store that fails: a grant publish that changes the sender gives `500 store_unavailable`. |
 | R-GRANT-7 | A test of `AppConfig::from_env` for the default. A test for each limit at the bound and one over it. |
 | R-GRANT-8 | The guard `both_token_checks_use_the_constant_time_comparison`, changed to read the new function. |
 
@@ -515,6 +565,8 @@ Manual, on the test station with a DJ publisher. Publisher ADR 0051
 3. Issue a grant with `expires_in_secs` of 120. After the end time, the
    result is the same as in step 2.
 4. Restart the relay with a live grant. `GET /grants` still shows it.
+5. Publish with a grant, then restart the relay. `GET /metadata` gives the
+   end block. The DJ publisher then sends its block again.
 
 ## Consequences
 
@@ -525,7 +577,8 @@ Manual, on the test station with a DJ publisher. Publisher ADR 0051
 - `README.md`, `docs/interoperability.md` and the runbook
   `docs/runbooks/reserved-live-items.md` change at the implementation
   (ADR 0014 R-WIRE-5).
-- `AGENTS.md` §Current State changes at the implementation.
+- `AGENTS.md` §Current State and the rule "A restart never restores a
+  snapshot" of `AGENTS.md` §4 change at the implementation.
 - The publisher implements `grant issue`, `grant list` and `grant revoke`
   against these routes. HitIt calls those commands.
 
