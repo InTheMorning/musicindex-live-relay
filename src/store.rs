@@ -1,9 +1,10 @@
 //! The event store boundary (ADR 0001).
 //!
-//! The store holds the identity of each live item. The identity is the event
-//! identifier, the token hash, the label, the creation time, and the item
-//! class. It does not hold the latest snapshot, the replay buffer, the
-//! broadcast sender, or the lease time. That state is live state, and
+//! The store holds the identity of each live item and its grants (ADR 0017).
+//! The identity is the event identifier, the token hash, the label, the
+//! creation time, and the item class. The store does not hold the latest
+//! snapshot, the replay buffer, the broadcast sender, or the lease time. That
+//! state is live state, and
 //! `RelayState` keeps it in memory beside the store.
 //!
 //! Two stores implement the boundary. `MemoryEventStore` keeps each item in
@@ -27,7 +28,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use subtle::ConstantTimeEq;
 
 /// The schema version that this build writes and reads.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// The schema of the state file. It runs in one transaction.
 const SCHEMA: &str = "
@@ -39,7 +40,20 @@ CREATE TABLE live_items (
     token_hash BLOB    NOT NULL CHECK (length(token_hash) = 32),
     label      TEXT    UNIQUE,
     created_at INTEGER NOT NULL,
-    class      TEXT    NOT NULL CHECK (class = 'reserved')
+    class      TEXT    NOT NULL CHECK (class = 'reserved'),
+    last_grant_sender TEXT
+) STRICT;
+";
+
+const GRANT_SCHEMA: &str = "
+CREATE TABLE grants (
+    grant_id TEXT NOT NULL PRIMARY KEY,
+    event_id TEXT NOT NULL REFERENCES live_items (event_id) ON DELETE CASCADE,
+    token_hash BLOB NOT NULL CHECK (length(token_hash) = 32),
+    label TEXT NOT NULL,
+    issued_at INTEGER NOT NULL,
+    expires_at INTEGER,
+    end_block TEXT NOT NULL
 ) STRICT;
 ";
 
@@ -115,6 +129,86 @@ impl std::fmt::Debug for StoredEvent {
     }
 }
 
+/// The stored credential and end block of one grant.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StoredGrant {
+    /// The grant identifier.
+    pub grant_id: String,
+    /// The event identifier.
+    pub event_id: String,
+    /// The SHA-256 hash of the grant token.
+    pub token_hash: [u8; 32],
+    /// The name of the grant.
+    pub label: String,
+    /// The issue time, in seconds since the Unix epoch.
+    pub issued_at: u64,
+    /// The end time, in seconds since the Unix epoch.
+    pub expires_at: Option<u64>,
+    /// The compact JSON text of the end block.
+    pub end_block: String,
+}
+
+impl StoredGrant {
+    /// Compares `candidate_hash` with the stored token hash in constant time.
+    pub fn token_hash_matches(&self, candidate_hash: &[u8; 32]) -> bool {
+        self.token_hash
+            .as_slice()
+            .ct_eq(candidate_hash.as_slice())
+            .into()
+    }
+}
+
+impl std::fmt::Debug for StoredGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredGrant")
+            .field("grant_id", &self.grant_id)
+            .field("event_id", &self.event_id)
+            .field("token_hash", &"<redacted>")
+            .field("label", &self.label)
+            .field("issued_at", &self.issued_at)
+            .field("expires_at", &self.expires_at)
+            .field("end_block", &self.end_block)
+            .finish()
+    }
+}
+
+/// The grants and last grant senders restored with the events.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StoredGrants {
+    /// Each grant, indexed by its identifier.
+    pub grants: HashMap<String, StoredGrant>,
+    /// Each non-NULL last grant sender, indexed by the event identifier.
+    pub last_grant_senders: HashMap<String, String>,
+}
+
+impl StoredGrants {
+    fn remove_event(&mut self, event_id: &str) {
+        self.grants.retain(|_, grant| grant.event_id != event_id);
+        self.last_grant_senders.remove(event_id);
+    }
+
+    fn delete_grant(&mut self, grant_id: &str) -> bool {
+        self.last_grant_senders
+            .retain(|_, sender| sender != grant_id);
+        self.grants.remove(grant_id).is_some()
+    }
+
+    fn set_sender(&mut self, event_id: &str, grant_id: Option<&str>) {
+        if let Some(grant_id) = grant_id {
+            self.last_grant_senders
+                .insert(event_id.into(), grant_id.into());
+        } else {
+            self.last_grant_senders.remove(event_id);
+        }
+    }
+
+    fn finish_startup(&mut self, now: u64) {
+        self.grants
+            .retain(|_, grant| grant.expires_at.is_none_or(|end| end > now));
+        self.last_grant_senders.clear();
+    }
+}
+
 /// An error from a store.
 ///
 /// The `Display` output holds no token and no token hash. A `Database` error
@@ -162,6 +256,8 @@ pub enum StoreError {
     LabelTaken,
     /// The store holds the maximum count of reserved items.
     ReservedLimitReached,
+    /// The event holds the maximum count of grants.
+    GrantLimitReached,
 }
 
 impl std::fmt::Display for StoreError {
@@ -186,6 +282,7 @@ impl std::fmt::Display for StoreError {
             Self::Database(source) => write!(f, "state file error: {source}"),
             Self::Poisoned => f.write_str("state file connection lock is poisoned"),
             Self::LabelTaken => f.write_str("label is already reserved"),
+            Self::GrantLimitReached => f.write_str("maximum grant count reached"),
             Self::ReservedLimitReached => f.write_str("maximum reserved item count reached"),
         }
     }
@@ -261,6 +358,25 @@ fn make_private(_path: &Path) -> Result<Option<u32>, StoreError> {
 /// subscriber. A read comes from memory and cannot fail. A write can touch
 /// the disk, so it returns a `Result`. A failed write changes nothing.
 pub trait EventStore: Send + Sync {
+    /// Returns the grants and senders from memory after `load` restores the SQLite store.
+    fn load_grants(&self) -> StoredGrants;
+
+    /// Adds a grant, or returns `GrantLimitReached` when its event is full.
+    fn insert_grant(&mut self, grant: StoredGrant, max_grants: usize) -> Result<(), StoreError>;
+
+    /// Deletes a grant and clears its sender references. Returns `true` if the grant existed.
+    fn delete_grant(&mut self, grant_id: &str) -> Result<bool, StoreError>;
+
+    /// Sets the last grant sender of an event.
+    fn set_last_grant_sender(
+        &mut self,
+        event_id: &str,
+        grant_id: Option<&str>,
+    ) -> Result<(), StoreError>;
+
+    /// Deletes grants with `expires_at <= now` and clears each last grant sender.
+    fn finish_startup(&mut self, now: u64) -> Result<(), StoreError>;
+
     /// Adds `event`. An item with the same identifier is replaced.
     ///
     /// # Errors
@@ -301,6 +417,7 @@ pub trait EventStore: Send + Sync {
 #[derive(Debug, Default)]
 pub struct MemoryEventStore {
     events: HashMap<String, StoredEvent>,
+    grant_state: StoredGrants,
 }
 
 impl MemoryEventStore {
@@ -311,7 +428,49 @@ impl MemoryEventStore {
 }
 
 impl EventStore for MemoryEventStore {
+    fn load_grants(&self) -> StoredGrants {
+        self.grant_state.clone()
+    }
+
+    fn insert_grant(&mut self, grant: StoredGrant, max_grants: usize) -> Result<(), StoreError> {
+        if self
+            .grant_state
+            .grants
+            .values()
+            .filter(|row| row.event_id == grant.event_id)
+            .count()
+            >= max_grants
+        {
+            return Err(StoreError::GrantLimitReached);
+        }
+        self.grant_state
+            .grants
+            .insert(grant.grant_id.clone(), grant);
+        Ok(())
+    }
+
+    fn delete_grant(&mut self, grant_id: &str) -> Result<bool, StoreError> {
+        Ok(self.grant_state.delete_grant(grant_id))
+    }
+
+    fn set_last_grant_sender(
+        &mut self,
+        event_id: &str,
+        grant_id: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.grant_state.set_sender(event_id, grant_id);
+        Ok(())
+    }
+
+    fn finish_startup(&mut self, now: u64) -> Result<(), StoreError> {
+        self.grant_state.finish_startup(now);
+        Ok(())
+    }
+
     fn insert(&mut self, event: StoredEvent) -> Result<(), StoreError> {
+        if event.class == EventClass::Ephemeral {
+            self.grant_state.remove_event(&event.event_id);
+        }
         self.events.insert(event.event_id.clone(), event);
         Ok(())
     }
@@ -321,6 +480,7 @@ impl EventStore for MemoryEventStore {
     }
 
     fn remove(&mut self, event_id: &str) -> Result<Option<StoredEvent>, StoreError> {
+        self.grant_state.remove_event(event_id);
         Ok(self.events.remove(event_id))
     }
 
@@ -340,6 +500,9 @@ impl EventStore for MemoryEventStore {
             }
             kept
         });
+        for event_id in &removed {
+            self.grant_state.remove_event(event_id);
+        }
         Ok(removed)
     }
 }
@@ -351,8 +514,9 @@ impl EventStore for MemoryEventStore {
 /// the file in one transaction before the store changes its memory, so a
 /// failed write leaves both sides unchanged.
 ///
-/// The file holds identity and the token hash only. It never holds a
-/// payload, a snapshot, a sequence number, or a replay buffer.
+/// The file also holds the grants, their end blocks, and the last grant
+/// senders (ADR 0017). It does not hold a snapshot, a sequence number, or a
+/// replay buffer.
 ///
 /// Each write is a blocking SQLite call. The caller must not make a write on
 /// an async worker thread for a long time.
@@ -360,6 +524,7 @@ impl EventStore for MemoryEventStore {
 pub struct SqliteEventStore {
     path: PathBuf,
     events: HashMap<String, StoredEvent>,
+    grant_state: StoredGrants,
     // The trait needs `Sync`, and a `Connection` is not `Sync`. Each write
     // has `&mut self` and uses `Mutex::get_mut`, so the mutex never blocks.
     connection: Mutex<Connection>,
@@ -395,6 +560,9 @@ impl SqliteEventStore {
         };
         let mut connection = Connection::open(path).map_err(open_error)?;
 
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .map_err(open_error)?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(open_error)?;
@@ -411,7 +579,17 @@ impl SqliteEventStore {
                 .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
                 .optional()
                 .map_err(open_error)?;
-            if found != Some(SCHEMA_VERSION) {
+            if found == Some(1) {
+                transaction
+                    .execute_batch("ALTER TABLE live_items ADD COLUMN last_grant_sender TEXT;")
+                    .map_err(open_error)?;
+                transaction
+                    .execute_batch(GRANT_SCHEMA)
+                    .map_err(open_error)?;
+                transaction
+                    .execute("UPDATE schema_version SET version = ?1", [SCHEMA_VERSION])
+                    .map_err(open_error)?;
+            } else if found != Some(SCHEMA_VERSION) {
                 return Err(StoreError::UnsupportedSchema {
                     path: path.to_path_buf(),
                     found,
@@ -419,6 +597,9 @@ impl SqliteEventStore {
             }
         } else {
             transaction.execute_batch(SCHEMA).map_err(open_error)?;
+            transaction
+                .execute_batch(GRANT_SCHEMA)
+                .map_err(open_error)?;
             transaction
                 .execute(
                     "INSERT INTO schema_version (version) VALUES (?1)",
@@ -431,6 +612,7 @@ impl SqliteEventStore {
         Ok(Self {
             path: path.to_path_buf(),
             events: HashMap::new(),
+            grant_state: StoredGrants::default(),
             connection: Mutex::new(connection),
             max_reserved,
             previous_mode,
@@ -451,6 +633,9 @@ impl SqliteEventStore {
     ///
     /// A row holds identity and the token hash only. The restored items
     /// replace the items in memory. A new file gives an empty set.
+    ///
+    /// The same load restores the grants and the last grant senders. Call
+    /// `load_grants` after `load` to read them from memory.
     ///
     /// # Errors
     ///
@@ -519,6 +704,43 @@ impl SqliteEventStore {
             });
         }
 
+        let mut grant_state = StoredGrants::default();
+        {
+            let mut statement = connection.prepare(
+                "SELECT grant_id, event_id, token_hash, label, issued_at, expires_at, end_block FROM grants"
+            ).map_err(read_error)?;
+            let mut rows = statement.query([]).map_err(read_error)?;
+            while let Some(row) = rows.next().map_err(read_error)? {
+                let token_hash: Vec<u8> = row.get(2).map_err(read_error)?;
+                let issued_at: i64 = row.get(4).map_err(read_error)?;
+                let expires_at: Option<i64> = row.get(5).map_err(read_error)?;
+                let grant = StoredGrant {
+                    grant_id: row.get(0).map_err(read_error)?,
+                    event_id: row.get(1).map_err(read_error)?,
+                    token_hash: token_hash
+                        .try_into()
+                        .map_err(|_| corrupt("a grant token hash does not have 32 bytes".into()))?,
+                    label: row.get(3).map_err(read_error)?,
+                    issued_at: u64::try_from(issued_at)
+                        .map_err(|_| corrupt("a grant issue time is negative".into()))?,
+                    expires_at: expires_at
+                        .map(u64::try_from)
+                        .transpose()
+                        .map_err(|_| corrupt("a grant end time is negative".into()))?,
+                    end_block: row.get(6).map_err(read_error)?,
+                };
+                grant_state.grants.insert(grant.grant_id.clone(), grant);
+            }
+            let mut statement = connection.prepare(
+                "SELECT event_id, last_grant_sender FROM live_items WHERE last_grant_sender IS NOT NULL"
+            ).map_err(read_error)?;
+            grant_state.last_grant_senders = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(read_error)?
+                .collect::<Result<_, _>>()
+                .map_err(read_error)?;
+        }
+        self.grant_state = grant_state;
         self.events = restored
             .iter()
             .map(|event| (event.event_id.clone(), event.clone()))
@@ -605,6 +827,91 @@ impl SqliteEventStore {
 }
 
 impl EventStore for SqliteEventStore {
+    fn load_grants(&self) -> StoredGrants {
+        self.grant_state.clone()
+    }
+
+    fn insert_grant(&mut self, grant: StoredGrant, max_grants: usize) -> Result<(), StoreError> {
+        let transaction = self
+            .connection()?
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let count: i64 = transaction.query_row(
+            "SELECT count(*) FROM grants WHERE event_id = ?1",
+            [&grant.event_id],
+            |row| row.get(0),
+        )?;
+        if usize::try_from(count).unwrap_or(usize::MAX) >= max_grants {
+            return Err(StoreError::GrantLimitReached);
+        }
+        let issued_at = i64::try_from(grant.issued_at).map_err(|error| {
+            StoreError::Database(rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+        })?;
+        let expires_at = grant
+            .expires_at
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|error| {
+                StoreError::Database(rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+            })?;
+        transaction.execute(
+            "INSERT INTO grants (grant_id, event_id, token_hash, label, issued_at, expires_at, end_block) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![grant.grant_id, grant.event_id, grant.token_hash.as_slice(), grant.label, issued_at, expires_at, grant.end_block],
+        )?;
+        transaction.commit()?;
+        self.grant_state
+            .grants
+            .insert(grant.grant_id.clone(), grant);
+        Ok(())
+    }
+
+    fn delete_grant(&mut self, grant_id: &str) -> Result<bool, StoreError> {
+        let transaction = self
+            .connection()?
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted =
+            transaction.execute("DELETE FROM grants WHERE grant_id = ?1", [grant_id])? != 0;
+        transaction.execute(
+            "UPDATE live_items SET last_grant_sender = NULL WHERE last_grant_sender = ?1",
+            [grant_id],
+        )?;
+        transaction.commit()?;
+        self.grant_state.delete_grant(grant_id);
+        Ok(deleted)
+    }
+
+    fn set_last_grant_sender(
+        &mut self,
+        event_id: &str,
+        grant_id: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let transaction = self
+            .connection()?
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = transaction.execute(
+            "UPDATE live_items SET last_grant_sender = ?2 WHERE event_id = ?1",
+            params![event_id, grant_id],
+        )?;
+        transaction.commit()?;
+        if changed != 0 {
+            self.grant_state.set_sender(event_id, grant_id);
+        }
+        Ok(())
+    }
+
+    fn finish_startup(&mut self, now: u64) -> Result<(), StoreError> {
+        let transaction = self
+            .connection()?
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "DELETE FROM grants WHERE expires_at <= ?1",
+            [i64::try_from(now).unwrap_or(i64::MAX)],
+        )?;
+        transaction.execute("UPDATE live_items SET last_grant_sender = NULL", [])?;
+        transaction.commit()?;
+        self.grant_state.finish_startup(now);
+        Ok(())
+    }
+
     fn insert(&mut self, event: StoredEvent) -> Result<(), StoreError> {
         match event.class {
             EventClass::Reserved => self.write_reserved(&event)?,
@@ -614,6 +921,7 @@ impl EventStore for SqliteEventStore {
             EventClass::Ephemeral => {
                 if self.is_reserved(&event.event_id) {
                     self.delete_rows(&[event.event_id.as_str()])?;
+                    self.grant_state.remove_event(&event.event_id);
                 }
             }
         }
@@ -629,6 +937,7 @@ impl EventStore for SqliteEventStore {
         if self.is_reserved(event_id) {
             self.delete_rows(&[event_id])?;
         }
+        self.grant_state.remove_event(event_id);
         Ok(self.events.remove(event_id))
     }
 
@@ -656,6 +965,9 @@ impl EventStore for SqliteEventStore {
         self.delete_rows(&reserved)?;
         for event_id in &removed {
             self.events.remove(event_id);
+        }
+        for event_id in &removed {
+            self.grant_state.remove_event(event_id);
         }
         Ok(removed)
     }
@@ -1056,5 +1368,335 @@ mod tests {
 
         assert!(err.to_string().contains(&path.display().to_string()));
         assert_eq!(std::fs::read(&path).expect("read"), garbage);
+    }
+    fn grant(grant_id: &str, event_id: &str, expires_at: Option<u64>) -> StoredGrant {
+        StoredGrant {
+            grant_id: grant_id.into(),
+            event_id: event_id.into(),
+            token_hash: [13; 32],
+            label: "DJ".into(),
+            issued_at: 10,
+            expires_at,
+            end_block: r#"{"title":"End"}"#.into(),
+        }
+    }
+
+    fn reopen(path: &Path) -> SqliteEventStore {
+        let mut store = SqliteEventStore::open(path, 10).expect("reopen");
+        store.load().expect("load");
+        store
+    }
+
+    #[test]
+    fn sqlite_version_two_has_the_grant_table_and_sender_column() {
+        let (_dir, _path, mut store) = open_store(10);
+        let connection = store.connection().expect("connection");
+        let version: i64 = connection
+            .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        connection
+            .prepare("SELECT last_grant_sender FROM live_items")
+            .expect("sender column");
+        connection.prepare("SELECT grant_id, event_id, token_hash, label, issued_at, expires_at, end_block FROM grants").expect("grant table");
+        let foreign_keys: bool = connection
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .unwrap();
+        assert!(foreign_keys);
+    }
+
+    #[test]
+    fn sqlite_migrates_version_one_and_preserves_the_event() {
+        const VERSION_ONE_SCHEMA: &str = "
+CREATE TABLE schema_version (
+    version INTEGER NOT NULL
+) STRICT;
+CREATE TABLE live_items (
+    event_id TEXT NOT NULL PRIMARY KEY,
+    token_hash BLOB NOT NULL CHECK (length(token_hash) = 32),
+    label TEXT UNIQUE,
+    created_at INTEGER NOT NULL,
+    class TEXT NOT NULL CHECK (class = 'reserved')
+) STRICT;
+INSERT INTO schema_version VALUES (1);
+";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch(VERSION_ONE_SCHEMA).unwrap();
+        connection
+            .execute(
+                "INSERT INTO live_items VALUES ('r', ?1, 'station', 5, 'reserved')",
+                params![[9_u8; 32].as_slice()],
+            )
+            .unwrap();
+        drop(connection);
+        let mut store = reopen(&path);
+        assert_eq!(store.get("r"), Some(reserved("r", Some("station"))));
+        assert_eq!(store.load_grants(), StoredGrants::default());
+        let connection = store.connection().unwrap();
+        let row: (i64, Option<String>) = connection
+            .query_row(
+                "SELECT version, last_grant_sender FROM schema_version, live_items",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (2, None));
+    }
+
+    #[test]
+    fn sqlite_rejects_version_three() {
+        let (_dir, path, mut store) = open_store(10);
+        store
+            .connection()
+            .unwrap()
+            .execute("UPDATE schema_version SET version = 3", [])
+            .unwrap();
+        drop(store);
+        assert!(matches!(
+            SqliteEventStore::open(&path, 10),
+            Err(StoreError::UnsupportedSchema { found: Some(3), .. })
+        ));
+    }
+
+    #[test]
+    fn sqlite_restores_every_grant_field_and_last_sender() {
+        let (_dir, path, mut store) = open_store(10);
+        store.insert(reserved("r", None)).unwrap();
+        let expected = grant("g", "r", Some(100));
+        store.insert_grant(expected.clone(), 2).unwrap();
+        store.set_last_grant_sender("r", Some("g")).unwrap();
+        drop(store);
+        let restored = reopen(&path).load_grants();
+        assert_eq!(restored.grants.get("g"), Some(&expected));
+        assert_eq!(
+            restored.last_grant_senders.get("r").map(String::as_str),
+            Some("g")
+        );
+    }
+
+    fn check_grant_operations(store: &mut dyn EventStore) {
+        store.insert(reserved("a", None)).unwrap();
+        store.insert(reserved("b", None)).unwrap();
+        store.insert_grant(grant("g1", "a", Some(20)), 2).unwrap();
+        store.insert_grant(grant("g2", "a", Some(21)), 2).unwrap();
+        let before = store.load_grants();
+        assert!(matches!(
+            store.insert_grant(grant("over", "a", None), 2),
+            Err(StoreError::GrantLimitReached)
+        ));
+        assert_eq!(store.load_grants(), before);
+        store.insert_grant(grant("g3", "b", None), 2).unwrap();
+        store.set_last_grant_sender("a", Some("g1")).unwrap();
+        store.set_last_grant_sender("b", Some("g3")).unwrap();
+        assert!(store.delete_grant("g1").unwrap());
+        assert!(!store.delete_grant("g1").unwrap());
+        let remaining = store.load_grants();
+        assert!(!remaining.grants.contains_key("g1"));
+        assert!(!remaining.last_grant_senders.contains_key("a"));
+        assert_eq!(
+            remaining.last_grant_senders.get("b").map(String::as_str),
+            Some("g3")
+        );
+        store.set_last_grant_sender("a", Some("g2")).unwrap();
+        store.set_last_grant_sender("a", None).unwrap();
+        assert!(!store.load_grants().last_grant_senders.contains_key("a"));
+        store.insert_grant(grant("past", "a", Some(19)), 2).unwrap();
+        store
+            .insert_grant(grant("boundary", "b", Some(20)), 2)
+            .unwrap();
+        store.finish_startup(20).unwrap();
+        let remaining = store.load_grants();
+        assert!(remaining.last_grant_senders.is_empty());
+        assert_eq!(remaining.grants.len(), 2);
+        assert!(remaining.grants.contains_key("g2"));
+        assert!(remaining.grants.contains_key("g3"));
+        store.remove("a").unwrap();
+        assert!(!store.load_grants().grants.contains_key("g2"));
+        store.retain(&mut |_| false).unwrap();
+        assert_eq!(store.load_grants(), StoredGrants::default());
+    }
+
+    #[test]
+    fn memory_grant_operations_keep_the_required_state() {
+        check_grant_operations(&mut MemoryEventStore::new());
+    }
+
+    #[test]
+    fn sqlite_grant_operations_survive_a_reopen() {
+        let (_dir, path, mut store) = open_store(10);
+        check_grant_operations(&mut store);
+        drop(store);
+        assert_eq!(reopen(&path).load_grants(), StoredGrants::default());
+    }
+
+    #[test]
+    fn sqlite_limit_uses_rows_from_an_earlier_process() {
+        let (_dir, path, mut store) = open_store(10);
+        store.insert(reserved("r", None)).unwrap();
+        store.insert_grant(grant("g", "r", None), 1).unwrap();
+        drop(store);
+        let before = std::fs::read(&path).unwrap();
+        let mut store = SqliteEventStore::open(&path, 10).unwrap();
+        assert!(matches!(
+            store.insert_grant(grant("over", "r", None), 1),
+            Err(StoreError::GrantLimitReached)
+        ));
+        assert!(store.load_grants().grants.is_empty());
+        drop(store);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(reopen(&path).load_grants().grants.len(), 1);
+    }
+
+    #[test]
+    fn sqlite_event_delete_cascades_and_replacement_clears_grants() {
+        for replace in [false, true] {
+            let (_dir, path, mut store) = open_store(10);
+            store.insert(reserved("r", None)).unwrap();
+            store.insert_grant(grant("g", "r", None), 1).unwrap();
+            store.set_last_grant_sender("r", Some("g")).unwrap();
+            if replace {
+                store.insert(stored("r", 20)).unwrap();
+            } else {
+                store.remove("r").unwrap();
+            }
+            assert_eq!(store.load_grants(), StoredGrants::default());
+            drop(store);
+            assert_eq!(reopen(&path).load_grants(), StoredGrants::default());
+        }
+    }
+
+    #[test]
+    fn sqlite_startup_cleanup_keeps_future_and_unlimited_grants() {
+        let (_dir, path, mut store) = open_store(10);
+        store.insert(reserved("r", None)).unwrap();
+        for (id, end) in [
+            ("past", Some(19)),
+            ("boundary", Some(20)),
+            ("future", Some(21)),
+            ("unlimited", None),
+        ] {
+            store.insert_grant(grant(id, "r", end), 4).unwrap();
+        }
+        store.set_last_grant_sender("r", Some("past")).unwrap();
+        drop(store);
+        let mut store = reopen(&path);
+        assert_eq!(store.load_grants().grants.len(), 4);
+        store.finish_startup(20).unwrap();
+        let expected = store.load_grants();
+        assert_eq!(expected.grants.len(), 2);
+        assert!(expected.grants.contains_key("future"));
+        assert!(expected.grants.contains_key("unlimited"));
+        assert!(expected.last_grant_senders.is_empty());
+        drop(store);
+        assert_eq!(reopen(&path).load_grants(), expected);
+    }
+
+    #[test]
+    fn grant_hash_comparison_and_debug_redaction() {
+        let grant = grant("g", "r", None);
+        assert!(grant.token_hash_matches(&[13; 32]));
+        assert!(!grant.token_hash_matches(&[14; 32]));
+        let output = format!("{grant:?}");
+        assert!(output.contains("<redacted>"));
+        assert!(!output.contains("[13, 13"));
+        assert_eq!(
+            StoreError::GrantLimitReached.to_string(),
+            "maximum grant count reached"
+        );
+    }
+
+    #[test]
+    fn sqlite_grant_file_holds_the_hash_and_never_the_token() {
+        use sha2::{Digest, Sha256};
+        let (dir, path, mut store) = open_store(10);
+        store.insert(reserved("r", None)).unwrap();
+        let token = "grant-token-that-must-never-reach-the-state-file";
+        let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let mut grant = grant("g", "r", None);
+        grant.token_hash = hash;
+        store.insert_grant(grant, 1).unwrap();
+        let stored: Vec<u8> = store
+            .connection()
+            .unwrap()
+            .query_row("SELECT token_hash FROM grants", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stored, hash);
+        drop(store);
+        assert!(
+            std::fs::read(&path)
+                .unwrap()
+                .windows(hash.len())
+                .any(|bytes| bytes == hash)
+        );
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+            assert!(
+                !bytes
+                    .windows(token.len())
+                    .any(|bytes| bytes == token.as_bytes())
+            );
+        }
+    }
+
+    #[test]
+    fn sqlite_load_rejects_invalid_grant_hashes_and_negative_times_atomically() {
+        for change in [
+            "token_hash = zeroblob(31)",
+            "issued_at = -1",
+            "expires_at = -1",
+        ] {
+            let (_dir, path, mut store) = open_store(10);
+            store.insert(reserved("r", None)).unwrap();
+            store.insert_grant(grant("g", "r", Some(20)), 1).unwrap();
+            store.set_last_grant_sender("r", Some("g")).unwrap();
+            let before = store.load_grants();
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch("PRAGMA ignore_check_constraints = ON")
+                .unwrap();
+            connection
+                .execute(&format!("UPDATE grants SET {change}"), [])
+                .unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(matches!(store.load(), Err(StoreError::Corrupt { .. })));
+            assert_eq!(store.load_grants(), before);
+            assert_eq!(store.get("r"), Some(reserved("r", None)));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn sqlite_failed_grant_writes_keep_the_file_and_memory_unchanged() {
+        let (_dir, path, mut store) = open_store(10);
+        store.insert(reserved("r", None)).unwrap();
+        store.insert_grant(grant("g", "r", Some(20)), 2).unwrap();
+        store.set_last_grant_sender("r", Some("g")).unwrap();
+        store
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_sender BEFORE UPDATE OF last_grant_sender ON live_items
+             BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+            )
+            .unwrap();
+        let before = store.load_grants();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(store.delete_grant("g").is_err());
+        assert!(store.set_last_grant_sender("r", None).is_err());
+        assert!(store.finish_startup(20).is_err());
+        assert!(
+            store
+                .insert_grant(grant("orphan", "missing", None), 2)
+                .is_err()
+        );
+        let mut invalid = grant("overflow", "r", None);
+        invalid.issued_at = u64::MAX;
+        assert!(store.insert_grant(invalid, 2).is_err());
+        assert_eq!(store.load_grants(), before);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        drop(store);
+        assert_eq!(reopen(&path).load_grants(), before);
     }
 }

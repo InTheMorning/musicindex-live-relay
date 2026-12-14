@@ -3150,6 +3150,7 @@ impl From<StoreError> for ApiError {
     /// detail, so the cause goes to the log only.
     fn from(err: StoreError) -> Self {
         match err {
+            StoreError::GrantLimitReached => Self::new(StatusCode::CONFLICT, "grant_limit_reached"),
             StoreError::LabelTaken => Self::new(StatusCode::CONFLICT, "label_already_reserved"),
             StoreError::ReservedLimitReached => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,

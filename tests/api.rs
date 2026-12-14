@@ -2280,7 +2280,14 @@ mod reserved {
         assert_eq!(table_columns(&state_file, "schema_version"), ["version"]);
         assert_eq!(
             table_columns(&state_file, "live_items"),
-            ["event_id", "token_hash", "label", "created_at", "class"]
+            [
+                "event_id",
+                "token_hash",
+                "label",
+                "created_at",
+                "class",
+                "last_grant_sender"
+            ]
         );
 
         // No file in the state directory holds the payload, the token, or
@@ -3504,17 +3511,30 @@ mod reserved {
                 .filter(|(kind, _)| kind != "index")
                 .map(|(_, name)| name.as_str())
                 .collect();
-            assert_eq!(tables, ["live_items", "schema_version"]);
+            // ADR 0017 R-GRANT-6: the grant table holds the end block of a
+            // grant. It is the only payload in the state file. A publish adds
+            // no row to it.
+            assert_eq!(tables, ["grants", "live_items", "schema_version"]);
             assert!(
                 objects
                     .iter()
                     .filter(|(kind, _)| kind == "index")
-                    .all(|(_, name)| name.starts_with("sqlite_autoindex_live_items")),
+                    .all(|(_, name)| {
+                        name.starts_with("sqlite_autoindex_live_items")
+                            || name.starts_with("sqlite_autoindex_grants")
+                    }),
                 "{objects:?}"
             );
             assert_eq!(
                 table_columns(&state_file, "live_items"),
-                ["event_id", "token_hash", "label", "created_at", "class"]
+                [
+                    "event_id",
+                    "token_hash",
+                    "label",
+                    "created_at",
+                    "class",
+                    "last_grant_sender"
+                ]
             );
             assert_eq!(table_columns(&state_file, "schema_version"), ["version"]);
             assert_eq!(reserved_row_count(&state_file), 1);
