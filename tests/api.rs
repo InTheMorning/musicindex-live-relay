@@ -7432,3 +7432,602 @@ mod live_item_discovery {
         );
     }
 }
+
+mod grants {
+    use super::*;
+    use musicindex_live_relay::AdminToken;
+
+    const ADMIN: &str = "test-admin-token-0123456789";
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        path: std::path::PathBuf,
+        router: axum::Router,
+        clock: Arc<AtomicU64>,
+        event_id: String,
+        primary: String,
+    }
+
+    impl Fixture {
+        async fn new(limit: usize) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state.sqlite3");
+            let (router, state, clock) = test_app_with(AppConfig {
+                admin_token: Some(AdminToken::new(ADMIN)),
+                state_file: path.clone(),
+                max_grants_per_event: limit,
+                ..AppConfig::for_tests()
+            });
+            let reserved = state.reserve_event(None).await.unwrap();
+            Self {
+                _dir: dir,
+                path,
+                router,
+                clock,
+                event_id: reserved.event_id,
+                primary: reserved.broadcaster_token,
+            }
+        }
+
+        async fn request(
+            &self,
+            method: &str,
+            suffix: &str,
+            token: Option<&str>,
+            body: impl Into<Body>,
+        ) -> axum::response::Response {
+            request(
+                self.router.clone(),
+                method,
+                &format!("/v1/liveitems/{}/{}", self.event_id, suffix),
+                token,
+                body,
+            )
+            .await
+        }
+
+        async fn issue(&self, body: Value) -> axum::response::Response {
+            self.request("POST", "grants", Some(&self.primary), body.to_string())
+                .await
+        }
+
+        async fn issue_ok(&self, body: Value) -> Value {
+            let response = self.issue(body).await;
+            assert_eq!(response.status(), StatusCode::CREATED);
+            read_json(response).await
+        }
+
+        async fn list(&self) -> Value {
+            let response = self
+                .request("GET", "grants", Some(&self.primary), Body::empty())
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            read_json(response).await
+        }
+    }
+
+    async fn request(
+        router: axum::Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: impl Into<Body>,
+    ) -> axum::response::Response {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(token) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        router
+            .oneshot(builder.body(body.into()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    fn valid() -> Value {
+        json!({"label": "DJ", "end_block": {"dead": true}})
+    }
+
+    async fn error(response: axum::response::Response, status: StatusCode, code: &str) {
+        assert_eq!(response.status(), status);
+        assert_eq!(read_json::<Value>(response).await, json!({"error": code}));
+    }
+
+    #[tokio::test]
+    async fn issue_list_and_management_credentials() {
+        let f = Fixture::new(8).await;
+        let first = f.issue_ok(valid()).await;
+        assert_eq!(first.as_object().unwrap().len(), 6);
+        assert_eq!(first["event_id"], f.event_id);
+        assert_eq!(first["grant_id"].as_str().unwrap().len(), 22);
+        assert_eq!(first["token"].as_str().unwrap().len(), 43);
+        assert_eq!(first["label"], "DJ");
+        assert_eq!(first["issued_at"], "1970-01-01T00:00:01Z");
+        assert!(first["expires_at"].is_null());
+        let second = f
+            .issue_ok(json!({"label": "Second", "expires_in_secs": 60, "end_block": {}}))
+            .await;
+        assert_eq!(second["expires_at"], "1970-01-01T00:01:01Z");
+        let list = f.list().await;
+        assert_eq!(list["grants"][0]["grant_id"], first["grant_id"]);
+        assert_eq!(list["grants"][1]["grant_id"], second["grant_id"]);
+        for grant in list["grants"].as_array().unwrap() {
+            assert_eq!(grant.as_object().unwrap().len(), 4);
+            for key in ["token", "token_hash", "end_block"] {
+                assert!(grant.get(key).is_none());
+            }
+        }
+        assert!(!list.to_string().contains(first["token"].as_str().unwrap()));
+        let token = first["token"].as_str().unwrap();
+        for (method, suffix) in [
+            ("POST", "grants".to_string()),
+            ("GET", "grants".to_string()),
+            (
+                "DELETE",
+                format!("grants/{}", first["grant_id"].as_str().unwrap()),
+            ),
+        ] {
+            error(
+                f.request(method, &suffix, Some(token), "invalid").await,
+                StatusCode::FORBIDDEN,
+                "grant_cannot_manage",
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_checks_credentials_before_the_body() {
+        let f = Fixture::new(8).await;
+        error(
+            f.request("POST", "grants", None, "bad").await,
+            StatusCode::UNAUTHORIZED,
+            "missing_bearer_token",
+        )
+        .await;
+        error(
+            request(
+                f.router.clone(),
+                "POST",
+                "/v1/liveitems/absent/grants",
+                Some(&f.primary),
+                "bad",
+            )
+            .await,
+            StatusCode::NOT_FOUND,
+            "event_not_found",
+        )
+        .await;
+        for token in ["wrong", ADMIN] {
+            error(
+                f.request("POST", "grants", Some(token), "bad").await,
+                StatusCode::FORBIDDEN,
+                "invalid_token",
+            )
+            .await;
+        }
+        let ephemeral = create_event(f.router.clone()).await;
+        error(
+            request(
+                f.router.clone(),
+                "POST",
+                &format!("/v1/liveitems/{}/grants", ephemeral.event_id),
+                Some(&ephemeral.broadcaster_token),
+                "bad",
+            )
+            .await,
+            StatusCode::CONFLICT,
+            "event_not_reserved",
+        )
+        .await;
+        for method in ["GET", "DELETE"] {
+            let suffix = if method == "GET" {
+                "grants"
+            } else {
+                "grants/absent"
+            };
+            error(
+                f.request(method, suffix, None, "").await,
+                StatusCode::UNAUTHORIZED,
+                "missing_bearer_token",
+            )
+            .await;
+            error(
+                f.request(method, suffix, Some("wrong"), "").await,
+                StatusCode::FORBIDDEN,
+                "invalid_token",
+            )
+            .await;
+            error(
+                request(
+                    f.router.clone(),
+                    method,
+                    &format!("/v1/liveitems/absent/{suffix}"),
+                    Some(&f.primary),
+                    "",
+                )
+                .await,
+                StatusCode::NOT_FOUND,
+                "event_not_found",
+            )
+            .await;
+            error(
+                request(
+                    f.router.clone(),
+                    method,
+                    &format!("/v1/liveitems/{}/{suffix}", ephemeral.event_id),
+                    Some(&ephemeral.broadcaster_token),
+                    "",
+                )
+                .await,
+                StatusCode::CONFLICT,
+                "event_not_reserved",
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_body_errors_and_validation_order() {
+        let f = Fixture::new(8).await;
+        for body in ["bad", "[]", "null"] {
+            error(
+                f.request("POST", "grants", Some(&f.primary), body).await,
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+            )
+            .await;
+        }
+        for body in [
+            json!({"label": "DJ", "end_block": {}, "starts_in_secs": 1}),
+            json!({"label": "DJ"}),
+            json!({"end_block": {}}),
+            json!({"label": 1, "end_block": {}}),
+            json!({"label": "", "end_block": [], "expires_in_secs": 59}),
+            json!({"label": "DJ", "end_block": {}, "expires_in_secs": 31_622_401}),
+            json!({"label": "DJ", "end_block": {}, "expires_in_secs": 60.5}),
+            json!({"label": "DJ", "end_block": {}, "expires_in_secs": null}),
+            json!({"label": "DJ", "end_block": {}, "expires_in_secs": -60}),
+            json!({"label": "DJ", "end_block": {}, "expires_in_secs": "60"}),
+        ] {
+            error(
+                f.issue(body).await,
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+            )
+            .await;
+        }
+        for label in ["".to_string(), "   ".to_string(), "x".repeat(65)] {
+            error(
+                f.issue(json!({"label": label, "end_block": []})).await,
+                StatusCode::BAD_REQUEST,
+                "invalid_label",
+            )
+            .await;
+        }
+        error(
+            f.issue(json!({"label": "DJ", "end_block": []})).await,
+            StatusCode::BAD_REQUEST,
+            "invalid_end_block",
+        )
+        .await;
+        let block = json!({"x": "x".repeat(8185)});
+        assert_eq!(block.to_string().len(), 8193);
+        error(
+            f.issue(json!({"label": "DJ", "end_block": block})).await,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+        )
+        .await;
+        error(
+            f.request(
+                "POST",
+                "grants",
+                Some(&f.primary),
+                " ".repeat(12 * 1024 + 1),
+            )
+            .await,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+        )
+        .await;
+        assert!(f.list().await["grants"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn grant_bounds_and_separate_rate_window() {
+        let f = Fixture::new(8).await;
+        let block = json!({"x": "x".repeat(8184)});
+        assert_eq!(block.to_string().len(), 8192);
+        f.issue_ok(json!({"label": "é".repeat(64), "expires_in_secs": 60, "end_block": block}))
+            .await;
+        f.issue_ok(json!({"label": "DJ", "expires_in_secs": 31_622_400, "end_block": {}}))
+            .await;
+        for _ in 0..3 {
+            f.issue_ok(valid()).await;
+        }
+        error(
+            f.issue(valid()).await,
+            StatusCode::TOO_MANY_REQUESTS,
+            "grant_rate_limited",
+        )
+        .await;
+        error(
+            f.request("GET", "grants", Some(&f.primary), "").await,
+            StatusCode::TOO_MANY_REQUESTS,
+            "grant_rate_limited",
+        )
+        .await;
+        error(
+            f.request("DELETE", "grants/absent", Some(&f.primary), "")
+                .await,
+            StatusCode::TOO_MANY_REQUESTS,
+            "grant_rate_limited",
+        )
+        .await;
+        f.clock.store(2, Ordering::SeqCst);
+        let mut last = Value::Null;
+        for _ in 0..3 {
+            last = f.issue_ok(valid()).await;
+        }
+        error(
+            f.issue(valid()).await,
+            StatusCode::CONFLICT,
+            "grant_limit_reached",
+        )
+        .await;
+        f.clock.store(3, Ordering::SeqCst);
+        let token = last["token"].as_str().unwrap();
+        for _ in 0..20 {
+            assert_eq!(
+                publish(f.router.clone(), &f.event_id, Some(token), json!({}))
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        error(
+            publish(f.router.clone(), &f.event_id, Some(token), json!({})).await,
+            StatusCode::TOO_MANY_REQUESTS,
+            "publish_rate_limited",
+        )
+        .await;
+        assert_eq!(
+            f.request(
+                "DELETE",
+                &format!("grants/{}", last["grant_id"].as_str().unwrap()),
+                Some(&f.primary),
+                ""
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+    }
+
+    async fn grant_writes(f: &Fixture, token: &str, expected: StatusCode) {
+        let png = b"\x89PNG\r\n\x1a\nimage";
+        use sha2::{Digest, Sha256};
+        let digest = format!("{:x}", Sha256::digest(png));
+        let routes = [
+            (
+                "POST",
+                "metadata".to_string(),
+                json!({"title": "DJ"}).to_string().into_bytes(),
+            ),
+            ("POST", "keepalive".to_string(), vec![]),
+            (
+                "POST",
+                "display".to_string(),
+                json!({"track": null}).to_string().into_bytes(),
+            ),
+            ("PUT", format!("artwork/{digest}"), png.to_vec()),
+        ];
+        for (method, suffix, body) in routes {
+            let response = f.request(method, &suffix, Some(token), body).await;
+            assert_eq!(response.status(), expected, "{suffix}");
+            if expected == StatusCode::FORBIDDEN {
+                assert_eq!(
+                    read_json::<Value>(response).await,
+                    json!({"error": "invalid_token"})
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn grant_writes_succeed_then_revoke_refuses_each_write() {
+        let f = Fixture::new(8).await;
+        let grant = f.issue_ok(valid()).await;
+        let token = grant["token"].as_str().unwrap();
+        grant_writes(&f, token, StatusCode::OK).await;
+        let suffix = format!("grants/{}", grant["grant_id"].as_str().unwrap());
+        let response = f.request("DELETE", &suffix, Some(&f.primary), "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            read_json::<Value>(response).await,
+            json!({"event_id": f.event_id, "grant_id": grant["grant_id"], "revoked": true, "end_block_served": false})
+        );
+        grant_writes(&f, token, StatusCode::FORBIDDEN).await;
+        error(
+            f.request("DELETE", &suffix, Some(&f.primary), "").await,
+            StatusCode::NOT_FOUND,
+            "grant_not_found",
+        )
+        .await;
+        assert!(f.list().await["grants"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn expiration_checks_the_clock_without_a_lease_tick() {
+        let f = Fixture::new(1).await;
+        let grant = f
+            .issue_ok(json!({"label": "DJ", "expires_in_secs": 60, "end_block": {}}))
+            .await;
+        f.clock.store(60, Ordering::SeqCst);
+        grant_writes(&f, grant["token"].as_str().unwrap(), StatusCode::OK).await;
+        f.clock.store(61, Ordering::SeqCst);
+        grant_writes(&f, grant["token"].as_str().unwrap(), StatusCode::FORBIDDEN).await;
+        assert!(f.list().await["grants"].as_array().unwrap().is_empty());
+        error(
+            f.request(
+                "DELETE",
+                &format!("grants/{}", grant["grant_id"].as_str().unwrap()),
+                Some(&f.primary),
+                "",
+            )
+            .await,
+            StatusCode::NOT_FOUND,
+            "grant_not_found",
+        )
+        .await;
+        f.issue_ok(valid()).await;
+    }
+
+    #[tokio::test]
+    async fn failed_store_writes_preserve_memory() {
+        let f = Fixture::new(8).await;
+        let grant = f.issue_ok(valid()).await;
+        let conn = rusqlite::Connection::open(&f.path).unwrap();
+        conn.execute_batch("CREATE TRIGGER fail_issue BEFORE INSERT ON grants BEGIN SELECT RAISE(ABORT, 'test failure'); END; CREATE TRIGGER fail_revoke BEFORE DELETE ON grants BEGIN SELECT RAISE(ABORT, 'test failure'); END;").unwrap();
+        error(
+            f.issue(valid()).await,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "store_unavailable",
+        )
+        .await;
+        let list = f.list().await;
+        assert_eq!(list["grants"].as_array().unwrap().len(), 1);
+        error(
+            f.request(
+                "DELETE",
+                &format!("grants/{}", grant["grant_id"].as_str().unwrap()),
+                Some(&f.primary),
+                "",
+            )
+            .await,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "store_unavailable",
+        )
+        .await;
+        assert_eq!(
+            publish(
+                f.router.clone(),
+                &f.event_id,
+                Some(grant["token"].as_str().unwrap()),
+                json!({})
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_sorts_grants_keeps_expired_grants_and_refuses_invalid_json() {
+        let mut f = Fixture::new(8).await;
+        let first = f.issue_ok(valid()).await;
+        let second = f.issue_ok(valid()).await;
+        let expired = f
+            .issue_ok(json!({"label": "Past", "expires_in_secs": 60, "end_block": {}}))
+            .await;
+        f.clock.store(61, Ordering::SeqCst);
+        let config = || AppConfig {
+            admin_token: Some(AdminToken::new(ADMIN)),
+            state_file: f.path.clone(),
+            ..AppConfig::for_tests()
+        };
+        let clock = || {
+            let clock = f.clock.clone();
+            Arc::new(move || clock.load(Ordering::SeqCst)) as Arc<dyn Fn() -> u64 + Send + Sync>
+        };
+        f.router = app(RelayState::try_with_clock(config(), clock()).unwrap());
+        let list = f.list().await;
+        let mut expected = vec![first["grant_id"].clone(), second["grant_id"].clone()];
+        expected.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        let actual: Vec<_> = list["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|grant| grant["grant_id"].clone())
+            .collect();
+        assert_eq!(actual, expected);
+        grant_writes(
+            &f,
+            expired["token"].as_str().unwrap(),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        let connection = rusqlite::Connection::open(&f.path).unwrap();
+        let count: i64 = connection
+            .query_row("SELECT count(*) FROM grants", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 3);
+        connection
+            .execute(
+                "UPDATE grants SET end_block = '{' WHERE grant_id = ?1",
+                [first["grant_id"].as_str().unwrap()],
+            )
+            .unwrap();
+        assert!(matches!(
+            RelayState::try_with_clock(config(), clock()),
+            Err(musicindex_live_relay::store::StoreError::Corrupt { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn reopen_preserves_grants_and_admin_delete_removes_them() {
+        let mut f = Fixture::new(8).await;
+        let first = f.issue_ok(valid()).await;
+        f.clock.store(2, Ordering::SeqCst);
+        let second = f.issue_ok(valid()).await;
+        let token = first["token"].as_str().unwrap();
+        let bytes = std::fs::read(&f.path).unwrap();
+        assert!(
+            !bytes
+                .windows(token.len())
+                .any(|part| part == token.as_bytes())
+        );
+        f.router = {
+            app(RelayState::try_with_clock(
+                AppConfig {
+                    admin_token: Some(AdminToken::new(ADMIN)),
+                    state_file: f.path.clone(),
+                    ..AppConfig::for_tests()
+                },
+                {
+                    let clock = f.clock.clone();
+                    Arc::new(move || clock.load(Ordering::SeqCst))
+                },
+            )
+            .unwrap())
+        };
+        let list = f.list().await;
+        assert_eq!(list["grants"][0]["grant_id"], first["grant_id"]);
+        assert_eq!(list["grants"][1]["grant_id"], second["grant_id"]);
+        assert_eq!(
+            publish(f.router.clone(), &f.event_id, Some(token), json!({}))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            request(
+                f.router.clone(),
+                "DELETE",
+                &format!("/v1/liveitems/reserved/{}", f.event_id),
+                Some(ADMIN),
+                ""
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        let mut store = musicindex_live_relay::store::SqliteEventStore::open(&f.path, 100).unwrap();
+        use musicindex_live_relay::store::EventStore;
+        store.load().unwrap();
+        assert!(store.load_grants().grants.is_empty());
+    }
+}

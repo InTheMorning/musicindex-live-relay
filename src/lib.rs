@@ -51,12 +51,28 @@ use tower_http::{cors::CorsLayer, limit::RequestBodyLimitLayer};
 
 use crate::store::{
     EventClass, EventStore, MemoryEventStore, SqliteEventStore, StoreError, StoredEvent,
+    StoredGrant,
 };
 
 /// The build values of this relay: the version, the git revision and the
 /// build time (musicindex ADR 0083 R-VERSION-1). `build.rs` gives the git
 /// revision and the build time to the compiler.
 pub const BUILD_INFO: BuildInfo = musicindex_build_info::build_info!();
+
+/// The default count of live grants for each event (ADR 0017 R-GRANT-7).
+const DEFAULT_MAX_GRANTS_PER_EVENT: usize = 8;
+/// The maximum character count of a grant label (ADR 0017 R-GRANT-7).
+const MAX_GRANT_LABEL_CHARS: usize = 64;
+/// The maximum byte count of a compact end block (ADR 0017 R-GRANT-7).
+const GRANT_END_BLOCK_MAX_BYTES: usize = 8 * 1024;
+/// The maximum byte count of a grant request body (ADR 0017 R-GRANT-7).
+const GRANT_BODY_LIMIT_BYTES: usize = 12 * 1024;
+/// The minimum grant duration in seconds (ADR 0017 R-GRANT-7).
+const MIN_GRANT_SECS: u64 = 60;
+/// The maximum grant duration in seconds (ADR 0017 R-GRANT-7).
+const MAX_GRANT_SECS: u64 = 31_622_400;
+/// The maximum grant requests for each event in one second (ADR 0017 R-GRANT-7).
+const MAX_GRANT_REQUESTS_PER_EVENT_PER_SEC: u32 = 5;
 
 const DEFAULT_BIND: &str = "127.0.0.1:8018";
 const DEFAULT_MAX_ACTIVE_EVENTS: usize = 1_000;
@@ -239,6 +255,8 @@ pub struct AppConfig {
     pub state_file: PathBuf,
     /// The maximum count of reserved items in the state file.
     pub max_reserved_items: usize,
+    /// The maximum count of live grants for each event (ADR 0017 R-GRANT-7).
+    pub max_grants_per_event: usize,
     /// The body limit of an image upload, in bytes (ADR 0003).
     pub artwork_max_bytes: usize,
     /// The maximum count of images that one event holds (ADR 0011).
@@ -289,6 +307,7 @@ impl AppConfig {
             lease: Duration::from_secs(parse_lease_secs()?),
             admin_token: parse_admin_token()?,
             state_file: env_parse("STATE_FILE", PathBuf::from(DEFAULT_STATE_FILE))?,
+            max_grants_per_event: parse_max_grants_per_event()?,
             max_reserved_items: env_parse("MAX_RESERVED_ITEMS", DEFAULT_MAX_RESERVED_ITEMS)?,
             artwork_max_bytes: parse_artwork_max_bytes()?,
             max_event_images: parse_max_event_images()?,
@@ -327,6 +346,7 @@ impl AppConfig {
             admin_token: None,
             state_file: PathBuf::from(DEFAULT_STATE_FILE),
             max_reserved_items: DEFAULT_MAX_RESERVED_ITEMS,
+            max_grants_per_event: DEFAULT_MAX_GRANTS_PER_EVENT,
             artwork_max_bytes: DEFAULT_ARTWORK_MAX_BYTES,
             max_event_images: DEFAULT_MAX_EVENT_IMAGES,
             max_listener_delay_secs: DEFAULT_MAX_LISTENER_DELAY_SECS,
@@ -414,6 +434,19 @@ fn parse_body_read_timeout_secs() -> Result<u64, ConfigError> {
         });
     }
     Ok(secs)
+}
+
+/// Reads the grant count limit (ADR 0017 R-GRANT-7).
+fn parse_max_grants_per_event() -> Result<usize, ConfigError> {
+    let count = env_parse("MAX_GRANTS_PER_EVENT", DEFAULT_MAX_GRANTS_PER_EVENT)?;
+    if count < 1 {
+        return Err(ConfigError {
+            key: "MAX_GRANTS_PER_EVENT",
+            value: count.to_string(),
+            message: "must be 1 or more".to_string(),
+        });
+    }
+    Ok(count)
 }
 
 /// Reads `MAX_PENDING_LISTENER_UPDATES`, the pending listener updates that
@@ -728,8 +761,33 @@ impl RelayState {
             }
             let restored = store.load()?;
             let now = clock();
+            let mut grants: Vec<_> = store.load_grants().grants.into_values().collect();
+            grants.sort_by(|a, b| (a.issued_at, &a.grant_id).cmp(&(b.issued_at, &b.grant_id)));
             for event in &restored {
                 live.insert(event.event_id.clone(), Arc::new(LiveEventState::new(now)));
+            }
+            for grant in grants {
+                let end_block = RawValue::from_string(grant.end_block.clone()).map_err(|_| {
+                    StoreError::Corrupt {
+                        path: config.state_file.clone(),
+                        reason: "invalid grant end block".to_string(),
+                    }
+                })?;
+                if let Some(event) = live.get_mut(&grant.event_id) {
+                    Arc::get_mut(event)
+                        .expect("startup owns the event")
+                        .grants
+                        .get_mut()
+                        .grants
+                        .push(EventGrant {
+                            grant_id: grant.grant_id,
+                            token_hash: grant.token_hash,
+                            label: grant.label,
+                            issued_at: grant.issued_at,
+                            expires_at: grant.expires_at,
+                            end_block: end_block.into(),
+                        });
+                }
             }
             // Log the path and the count only. No identifier and no hash.
             tracing::info!(
@@ -879,6 +937,161 @@ impl RelayState {
             live_item_url: format!("/v1/liveitems/{event_id}"),
             label,
         })
+    }
+
+    /// Issues a durable grant with the primary token (ADR 0017 R-GRANT-1).
+    async fn issue_grant(
+        &self,
+        event_id: &str,
+        token: &str,
+        body: Result<Bytes, ApiError>,
+    ) -> Result<Value, ApiError> {
+        let (stored, event) = self.get_entry(event_id).await?;
+        let mut grants = event.grants.write().await;
+        let now = self.now();
+        authorize_grants(&stored, &grants, token, now)?;
+        let body: Value = serde_json::from_slice(&body?)
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_body"))?;
+        let object = body
+            .as_object()
+            .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid_body"))?;
+        let invalid = || ApiError::new(StatusCode::BAD_REQUEST, "invalid_grant");
+        if object
+            .keys()
+            .any(|key| !matches!(key.as_str(), "label" | "end_block" | "expires_in_secs"))
+            || !object.contains_key("end_block")
+        {
+            return Err(invalid());
+        }
+        let label = object
+            .get("label")
+            .and_then(Value::as_str)
+            .ok_or_else(invalid)?;
+        let duration = object
+            .get("expires_in_secs")
+            .map(|value| {
+                value
+                    .as_u64()
+                    .filter(|secs| (MIN_GRANT_SECS..=MAX_GRANT_SECS).contains(secs))
+                    .ok_or_else(invalid)
+            })
+            .transpose()?;
+        if label.trim().is_empty() || label.chars().count() > MAX_GRANT_LABEL_CHARS {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_label"));
+        }
+        let end_block = &object["end_block"];
+        if !end_block.is_object() {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_end_block"));
+        }
+        let end_block = serde_json::to_string(end_block).expect("JSON serializes");
+        if end_block.len() > GRANT_END_BLOCK_MAX_BYTES {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+            ));
+        }
+        grant_slot(&event, now)?;
+        let max_grants = self.inner.config.max_grants_per_event;
+        if grants
+            .grants
+            .iter()
+            .filter(|grant| !grant.ended(now))
+            .count()
+            >= max_grants
+        {
+            return Err(ApiError::new(StatusCode::CONFLICT, "grant_limit_reached"));
+        }
+        let token = random_urlsafe(TOKEN_BYTES);
+        let grant = EventGrant {
+            grant_id: random_urlsafe(EVENT_ID_BYTES),
+            token_hash: hash_token(&token),
+            label: label.to_string(),
+            issued_at: now,
+            expires_at: duration.map(|secs| now + secs),
+            end_block: RawValue::from_string(end_block)
+                .expect("JSON serializes")
+                .into(),
+        };
+        let mut events = Arc::clone(&self.inner.events).write_owned().await;
+        if !events
+            .live
+            .get(event_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &event))
+        {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "event_not_found"));
+        }
+        let row = StoredGrant {
+            event_id: event_id.to_string(),
+            grant_id: grant.grant_id.clone(),
+            token_hash: grant.token_hash,
+            label: grant.label.clone(),
+            issued_at: grant.issued_at,
+            expires_at: grant.expires_at,
+            end_block: grant.end_block.get().to_string(),
+        };
+        let (_events, result) = tokio::task::spawn_blocking(move || {
+            let result = events.store.insert_grant(row, max_grants);
+            (events, result)
+        })
+        .await
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "store_unavailable"))?;
+        result?;
+        let mut response = grant.summary();
+        response["event_id"] = json!(event_id);
+        response["token"] = json!(token);
+        grants.grants.push(grant);
+        Ok(response)
+    }
+
+    /// Lists live grants without secrets (ADR 0017 R-GRANT-1).
+    async fn list_grants(&self, event_id: &str, token: &str) -> Result<Value, ApiError> {
+        let (stored, event) = self.get_entry(event_id).await?;
+        let grants = event.grants.read().await;
+        let now = self.now();
+        authorize_grants(&stored, &grants, token, now)?;
+        grant_slot(&event, now)?;
+        Ok(
+            json!({"event_id": event_id, "grants": grants.grants.iter().filter(|grant| !grant.ended(now)).map(EventGrant::summary).collect::<Vec<_>>()}),
+        )
+    }
+
+    /// Revokes a grant after the durable delete succeeds (ADR 0017 R-GRANT-3).
+    async fn revoke_grant(
+        &self,
+        event_id: &str,
+        grant_id: &str,
+        token: &str,
+    ) -> Result<Value, ApiError> {
+        let (stored, event) = self.get_entry(event_id).await?;
+        let mut grants = event.grants.write().await;
+        let now = self.now();
+        authorize_grants(&stored, &grants, token, now)?;
+        grant_slot(&event, now)?;
+        let index = grants
+            .grants
+            .iter()
+            .position(|grant| grant.grant_id == grant_id && !grant.ended(now))
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "grant_not_found"))?;
+        let mut events = Arc::clone(&self.inner.events).write_owned().await;
+        if !events
+            .live
+            .get(event_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &event))
+        {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "event_not_found"));
+        }
+        let id = grant_id.to_string();
+        let (_events, result) = tokio::task::spawn_blocking(move || {
+            let result = events.store.delete_grant(&id);
+            (events, result)
+        })
+        .await
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "store_unavailable"))?;
+        result?;
+        grants.grants.remove(index);
+        Ok(
+            json!({"event_id": event_id, "grant_id": grant_id, "revoked": true, "end_block_served": false}),
+        )
     }
 
     /// Returns the reserved items, oldest first (ADR 0001).
@@ -1042,7 +1255,11 @@ impl RelayState {
         body: PublishMetadataRequest,
     ) -> Result<PublishMetadataResponse, ApiError> {
         let (stored, event) = self.get_entry(event_id).await?;
-        if !stored.token_hash_matches(&hash_token(token)) {
+        let grants = event.grants.read().await;
+        if matches!(
+            credential(&stored, &grants, &hash_token(token), self.now()),
+            Credential::None
+        ) {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "invalid_token"));
         }
         let listener_delay_secs = listener_delay_secs?;
@@ -1212,7 +1429,11 @@ impl RelayState {
         token: &str,
     ) -> Result<KeepaliveResponse, ApiError> {
         let (stored, event) = self.get_entry(event_id).await?;
-        if !stored.token_hash_matches(&hash_token(token)) {
+        let grants = event.grants.read().await;
+        if matches!(
+            credential(&stored, &grants, &hash_token(token), self.now()),
+            Credential::None
+        ) {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "invalid_token"));
         }
 
@@ -1292,7 +1513,11 @@ impl RelayState {
         body: Result<Bytes, ApiError>,
     ) -> Result<PublishDisplayResponse, ApiError> {
         let (stored, event) = self.get_entry(event_id).await?;
-        if !stored.token_hash_matches(&hash_token(token)) {
+        let grants = event.grants.read().await;
+        if matches!(
+            credential(&stored, &grants, &hash_token(token), self.now()),
+            Credential::None
+        ) {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "invalid_token"));
         }
         if stored.class != EventClass::Reserved {
@@ -1375,7 +1600,11 @@ impl RelayState {
         body: Result<Bytes, ApiError>,
     ) -> Result<UploadArtworkResponse, ApiError> {
         let (stored, event) = self.get_entry(event_id).await?;
-        if !stored.token_hash_matches(&hash_token(token)) {
+        let grants = event.grants.read().await;
+        if matches!(
+            credential(&stored, &grants, &hash_token(token), self.now()),
+            Credential::None
+        ) {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "invalid_token"));
         }
         if stored.class != EventClass::Reserved {
@@ -2192,8 +2421,125 @@ fn unique_event_id(store: &dyn EventStore) -> String {
     }
 }
 
-/// The live half of an event. It is never stored.
+/// The grants in the sequence of issue (ADR 0017 R-GRANT-1).
+#[derive(Debug, Default)]
+struct EventGrants {
+    grants: Vec<EventGrant>,
+}
+
+/// One grant with a parsed end block (ADR 0017 R-GRANT-3).
+struct EventGrant {
+    grant_id: String,
+    token_hash: [u8; 32],
+    label: String,
+    issued_at: u64,
+    expires_at: Option<u64>,
+    end_block: Arc<RawValue>,
+}
+
+impl std::fmt::Debug for EventGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventGrant")
+            .field("grant_id", &self.grant_id)
+            .field("token_hash", &"<redacted>")
+            .field("label", &self.label)
+            .field("issued_at", &self.issued_at)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+impl EventGrant {
+    fn ended(&self, now: u64) -> bool {
+        self.expires_at.is_some_and(|end| end <= now)
+    }
+
+    fn summary(&self) -> Value {
+        json!({
+            "grant_id": self.grant_id,
+            "label": self.label,
+            "issued_at": format_timestamp(self.issued_at),
+            "expires_at": self.expires_at.map(format_timestamp),
+        })
+    }
+}
+
+/// The matched credential of an event (ADR 0017 R-GRANT-8).
+#[derive(Debug)]
+enum Credential {
+    Primary,
+    Grant(String),
+    None,
+}
+
+/// Compares each hash, also after a match (ADR 0017 R-GRANT-8).
+fn credential(
+    stored: &StoredEvent,
+    grants: &EventGrants,
+    candidate: &[u8; 32],
+    now: u64,
+) -> Credential {
+    let primary = stored.token_hash.ct_eq(candidate);
+    let mut matched = None;
+    for grant in &grants.grants {
+        let equal = grant.token_hash.ct_eq(candidate);
+        if bool::from(equal) & !grant.ended(now) {
+            matched = Some(grant.grant_id.clone());
+        }
+    }
+    if bool::from(primary) {
+        Credential::Primary
+    } else {
+        matched.map_or(Credential::None, Credential::Grant)
+    }
+}
+
+/// Checks the management credential and event class (ADR 0017 R-GRANT-1).
+fn authorize_grants(
+    stored: &StoredEvent,
+    grants: &EventGrants,
+    token: &str,
+    now: u64,
+) -> Result<(), ApiError> {
+    match credential(stored, grants, &hash_token(token), now) {
+        Credential::Primary => {}
+        Credential::Grant(id) => {
+            drop(id);
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "grant_cannot_manage"));
+        }
+        Credential::None => return Err(ApiError::new(StatusCode::FORBIDDEN, "invalid_token")),
+    }
+    if stored.class != EventClass::Reserved {
+        return Err(ApiError::new(StatusCode::CONFLICT, "event_not_reserved"));
+    }
+    Ok(())
+}
+
+/// Checks the grant rate window (ADR 0017 R-GRANT-7).
+fn grant_slot(event: &LiveEventState, now: u64) -> Result<(), ApiError> {
+    if !try_acquire_window_slot(
+        &event.grant_window,
+        now,
+        MAX_GRANT_REQUESTS_PER_EVENT_PER_SEC,
+    ) {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "grant_rate_limited",
+        ));
+    }
+    Ok(())
+}
+
+/// The live half of an event. It is never stored. Only its grants are in
+/// the state file (ADR 0017 R-GRANT-6).
 struct LiveEventState {
+    /// The grant lock (ADR 0017 R-GRANT-3 item 5).
+    /// Lock order: `grants`, `listener_order`, `inner`, then `display`.
+    /// Never take this lock while holding `RelayStateInner::events`.
+    /// The table lock can be taken while this lock is held.
+    grants: RwLock<EventGrants>,
+    /// The grant rate window (ADR 0017 R-GRANT-7).
+    grant_window: AtomicU64,
     last_activity: AtomicU64,
     renewed_at: AtomicU64,
     publish_window: AtomicU64,
@@ -2594,6 +2940,8 @@ impl LiveEventState {
             last_activity: AtomicU64::new(now),
             renewed_at: AtomicU64::new(now),
             publish_window: AtomicU64::new(0),
+            grants: RwLock::new(EventGrants::default()),
+            grant_window: AtomicU64::new(0),
             last_publish_at: Mutex::new(None),
             listener_delay_secs: AtomicU64::new(0),
             inner: RwLock::new(LiveEventInner {
@@ -3347,6 +3695,16 @@ pub fn app(state: RelayState) -> Router {
         .route("/v1/liveitems/{event_id}/events", get(events))
         .route("/v1/liveitems/{event_id}/keepalive", post(keepalive_route))
         .route(
+            "/v1/liveitems/{event_id}/grants",
+            post(issue_grant)
+                .get(list_grants)
+                .route_layer(RequestBodyLimitLayer::new(GRANT_BODY_LIMIT_BYTES)),
+        )
+        .route(
+            "/v1/liveitems/{event_id}/grants/{grant_id}",
+            delete(revoke_grant),
+        )
+        .route(
             "/v1/liveitems/{event_id}/display",
             get(display_state)
                 .post(publish_display)
@@ -3485,6 +3843,47 @@ async fn create_event(
     AxumState(state): AxumState<RelayState>,
 ) -> Result<Json<CreateEventResponse>, ApiError> {
     Ok(Json(state.create_event().await?))
+}
+
+/// Handles grant issue with the primary credential (ADR 0017 R-GRANT-1).
+async fn issue_grant(
+    AxumState(state): AxumState<RelayState>,
+    Path(event_id): Path<String>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let token = bearer_token(&headers)?;
+    let body = body.map_err(|rejection| {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large")
+        } else {
+            ApiError::new(StatusCode::BAD_REQUEST, "invalid_body")
+        }
+    });
+    Ok((
+        StatusCode::CREATED,
+        Json(state.issue_grant(&event_id, token, body).await?),
+    ))
+}
+
+/// Handles the grant list (ADR 0017 R-GRANT-1).
+async fn list_grants(
+    AxumState(state): AxumState<RelayState>,
+    Path(event_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let token = bearer_token(&headers)?;
+    Ok(Json(state.list_grants(&event_id, token).await?))
+}
+
+/// Handles a grant revoke (ADR 0017 R-GRANT-1).
+async fn revoke_grant(
+    AxumState(state): AxumState<RelayState>,
+    Path((event_id, grant_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let token = bearer_token(&headers)?;
+    Ok(Json(state.revoke_grant(&event_id, &grant_id, token).await?))
 }
 
 /// Handles `POST /v1/liveitems/reserved`.
@@ -5582,6 +5981,126 @@ mod tests {
     }
 
     #[test]
+    fn grant_configuration_has_a_default_and_refuses_zero() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let previous = std::env::var_os("MAX_GRANTS_PER_EVENT");
+        // SAFETY: ENV_LOCK protects these environment changes (ADR 0017 R-GRANT-7).
+        let (default, zero) = unsafe {
+            std::env::remove_var("MAX_GRANTS_PER_EVENT");
+            let default = AppConfig::from_env();
+            std::env::set_var("MAX_GRANTS_PER_EVENT", "0");
+            let zero = AppConfig::from_env();
+            if let Some(previous) = previous {
+                std::env::set_var("MAX_GRANTS_PER_EVENT", previous);
+            } else {
+                std::env::remove_var("MAX_GRANTS_PER_EVENT");
+            }
+            (default, zero)
+        };
+        assert_eq!(default.unwrap().max_grants_per_event, 8);
+        assert_eq!(zero.unwrap_err().key, "MAX_GRANTS_PER_EVENT");
+    }
+
+    #[tokio::test]
+    async fn grant_writes_wait_for_the_grant_lock_and_refuse_a_removed_grant() {
+        let (state, _) = test_state(1);
+        let reserved = state.reserve_event(None).await.unwrap();
+        let grant = state
+            .issue_grant(
+                &reserved.event_id,
+                &reserved.broadcaster_token,
+                Ok(Bytes::from_static(br#"{"label":"DJ","end_block":{}}"#)),
+            )
+            .await
+            .unwrap();
+        let event = state.get_event(&reserved.event_id).await.unwrap();
+        let mut guard = event.grants.write().await;
+        let mut tasks = Vec::new();
+        for operation in 0..4 {
+            let state = state.clone();
+            let event_id = reserved.event_id.clone();
+            let token = grant["token"].as_str().unwrap().to_string();
+            tasks.push(tokio::spawn(async move {
+                match operation {
+                    0 => state
+                        .publish_metadata(
+                            &event_id,
+                            &token,
+                            Ok(0),
+                            PublishMetadataRequest(json!({})),
+                        )
+                        .await
+                        .map(|_| ()),
+                    1 => state.keepalive(&event_id, &token).await.map(|_| ()),
+                    2 => state
+                        .publish_display(
+                            &event_id,
+                            &token,
+                            Ok(Bytes::from_static(br#"{"track":null}"#)),
+                        )
+                        .await
+                        .map(|_| ()),
+                    _ => state
+                        .upload_artwork(&event_id, "invalid", &token, Ok(Bytes::new()))
+                        .await
+                        .map(|_| ()),
+                }
+            }));
+        }
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        for task in &tasks {
+            assert!(
+                !task.is_finished(),
+                "ADR 0017 R-GRANT-3: each write must wait for the grant lock."
+            );
+        }
+        guard.grants.clear();
+        drop(guard);
+        for task in tasks {
+            let error = task.await.unwrap().unwrap_err();
+            assert_eq!(error.status, StatusCode::FORBIDDEN);
+            assert_eq!(error.code, "invalid_token");
+        }
+        assert!(event.inner.read().await.latest.is_none());
+        assert_eq!(event.last_publish_at(), None);
+    }
+
+    #[tokio::test]
+    async fn expired_grants_do_not_use_the_memory_store_limit() {
+        let (state, clock) = test_state(1);
+        let reserved = state.reserve_event(None).await.unwrap();
+        for _ in 0..8 {
+            state
+                .issue_grant(
+                    &reserved.event_id,
+                    &reserved.broadcaster_token,
+                    Ok(Bytes::from_static(
+                        br#"{"label":"DJ","expires_in_secs":60,"end_block":{}}"#,
+                    )),
+                )
+                .await
+                .unwrap();
+            clock.fetch_add(1, Ordering::SeqCst);
+        }
+        clock.store(100, Ordering::SeqCst);
+        state
+            .issue_grant(
+                &reserved.event_id,
+                &reserved.broadcaster_token,
+                Ok(Bytes::from_static(br#"{"label":"DJ","end_block":{}}"#)),
+            )
+            .await
+            .unwrap();
+        let event = state.get_event(&reserved.event_id).await.unwrap();
+        let grants = event.grants.read().await;
+        let debug = format!("{grants:?}");
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains(&format!("{:?}", grants.grants[0].token_hash)));
+    }
+
+    #[test]
     fn admin_token_matches_only_the_same_token() {
         let admin_token = AdminToken::new("test-admin-token-0123456789");
 
@@ -5595,7 +6114,7 @@ mod tests {
     /// test module.
     fn production_source(source: &'static str) -> &'static str {
         source
-            .split_once("#[cfg(test)]")
+            .split_once("\n#[cfg(test)]")
             .map_or(source, |(production, _)| production)
     }
 
@@ -5615,17 +6134,13 @@ mod tests {
         &source[start..start + end]
     }
 
-    // ADR 0001 §Invariants: token comparison stays constant time, for the
-    // admin token and for the broadcaster token. A test cannot measure the
-    // time of a comparison reliably. This guard proves that both checks go
-    // through `subtle::ConstantTimeEq` and that no hash is compared with
-    // `==` or `!=`.
+    // ADR 0017 R-GRANT-8: each event credential check uses constant-time comparison.
     #[test]
     fn both_token_checks_use_the_constant_time_comparison() {
-        const FIX: &str = "ADR 0001 §Invariants and AGENTS.md §4: compare a token hash with \
+        const FIX: &str = "ADR 0017 R-GRANT-8: compare a token hash with \
                            `subtle::ConstantTimeEq::ct_eq`, never with `==`. Route each token \
                            check through `AdminToken::matches` or \
-                           `StoredEvent::token_hash_matches`.";
+                           `credential`.";
         let lib = production_source(include_str!("lib.rs"));
         let store = production_source(include_str!("store.rs"));
 
@@ -5634,20 +6149,20 @@ mod tests {
             "{FIX} `AdminToken::matches` does not call `ct_eq`."
         );
         assert!(
-            function_body(store, "pub fn token_hash_matches(").contains(".ct_eq("),
-            "{FIX} `StoredEvent::token_hash_matches` does not call `ct_eq`."
+            function_body(lib, "fn credential(").contains(".ct_eq("),
+            "{FIX} `credential` does not call `ct_eq`."
         );
 
-        // The admin check, the publish check, and the keepalive check each
-        // call one of the two functions.
+        // ADR 0017 R-GRANT-8: each route uses the credential function.
         assert!(
             function_body(lib, "fn authorize_admin(").contains("admin_token.matches("),
             "{FIX} The admin check does not call `AdminToken::matches`."
         );
         for signature in ["pub async fn publish_metadata(", "pub async fn keepalive("] {
             assert!(
-                function_body(lib, signature).contains(".token_hash_matches(&hash_token(token))"),
-                "{FIX} `{signature}` does not call `StoredEvent::token_hash_matches`."
+                function_body(lib, signature)
+                    .contains("credential(&stored, &grants, &hash_token(token)"),
+                "{FIX} `{signature}` does not call `credential`."
             );
         }
 
@@ -5665,31 +6180,35 @@ mod tests {
         }
     }
 
-    // ADR 0003 §Routes: a display publish checks the broadcaster token as a
-    // publish does. This guard proves that the check goes through
-    // `StoredEvent::token_hash_matches`, which calls `ct_eq`.
+    // ADR 0017 R-GRANT-8: a display publish uses the credential function.
     #[test]
     fn the_display_token_check_uses_the_constant_time_comparison() {
         let lib = production_source(include_str!("lib.rs"));
         assert!(
+            function_body(lib, "fn credential(").contains(".ct_eq("),
+            "ADR 0017 R-GRANT-8: use ct_eq in credential."
+        );
+        assert!(
             function_body(lib, "pub async fn publish_display(")
-                .contains(".token_hash_matches(&hash_token(token))"),
-            "ADR 0003 §Routes and AGENTS.md §4: `publish_display` must check the token with \
-             `StoredEvent::token_hash_matches`, never with `==`."
+                .contains("credential(&stored, &grants, &hash_token(token)"),
+            "ADR 0017 R-GRANT-8: `publish_display` must check the token with \
+             `credential`, never with `==`."
         );
     }
 
-    // ADR 0003 §Routes: an image upload checks the broadcaster token as a
-    // publish does. This guard proves that the check goes through
-    // `StoredEvent::token_hash_matches`, which calls `ct_eq`.
+    // ADR 0017 R-GRANT-8: an image upload uses the credential function.
     #[test]
     fn the_artwork_token_check_uses_the_constant_time_comparison() {
         let lib = production_source(include_str!("lib.rs"));
         assert!(
+            function_body(lib, "fn credential(").contains(".ct_eq("),
+            "ADR 0017 R-GRANT-8: use ct_eq in credential."
+        );
+        assert!(
             function_body(lib, "pub async fn upload_artwork(")
-                .contains(".token_hash_matches(&hash_token(token))"),
-            "ADR 0003 §Routes and AGENTS.md §4: `upload_artwork` must check the token with \
-             `StoredEvent::token_hash_matches`, never with `==`."
+                .contains("credential(&stored, &grants, &hash_token(token)"),
+            "ADR 0017 R-GRANT-8: `upload_artwork` must check the token with \
+             `credential`, never with `==`."
         );
     }
 }

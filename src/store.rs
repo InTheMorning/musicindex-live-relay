@@ -437,7 +437,10 @@ impl EventStore for MemoryEventStore {
             .grant_state
             .grants
             .values()
-            .filter(|row| row.event_id == grant.event_id)
+            .filter(|row| {
+                row.event_id == grant.event_id
+                    && row.expires_at.is_none_or(|end| end > grant.issued_at)
+            })
             .count()
             >= max_grants
         {
@@ -835,17 +838,17 @@ impl EventStore for SqliteEventStore {
         let transaction = self
             .connection()?
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let issued_at = i64::try_from(grant.issued_at).map_err(|error| {
+            StoreError::Database(rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+        })?;
         let count: i64 = transaction.query_row(
-            "SELECT count(*) FROM grants WHERE event_id = ?1",
-            [&grant.event_id],
+            "SELECT count(*) FROM grants WHERE event_id = ?1 AND (expires_at IS NULL OR expires_at > ?2)",
+            params![&grant.event_id, issued_at],
             |row| row.get(0),
         )?;
         if usize::try_from(count).unwrap_or(usize::MAX) >= max_grants {
             return Err(StoreError::GrantLimitReached);
         }
-        let issued_at = i64::try_from(grant.issued_at).map_err(|error| {
-            StoreError::Database(rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-        })?;
         let expires_at = grant
             .expires_at
             .map(i64::try_from)

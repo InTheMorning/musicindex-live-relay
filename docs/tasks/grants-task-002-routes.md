@@ -145,9 +145,14 @@ functions. In this packet, a revoke gives `"end_block_served": false`.
     write fails, give `500 store_unavailable` and keep the grant in
     memory. Then remove the grant from `EventGrants`. Give `200` with
     `{"event_id", "grant_id", "revoked": true, "end_block_served": false}`.
-12. Startup: in `try_with_clock`, put the loaded grants of each reserved
-    event into the `EventGrants` of its `LiveEventState`. Keep a grant with
-    a past end time. The credential function refuses it, and the list
+12. Startup: in `try_with_clock`, read `store.load_grants()` after `load`.
+    Put the grants of each reserved event into the `EventGrants` of its
+    `LiveEventState`. `StoredGrants.grants` is a `HashMap`, so sort the
+    grants of an event by `issued_at` and then by `grant_id`. Parse each
+    `end_block` text into an `Arc<RawValue>`. A text that does not parse
+    gives a startup error, in the form of the other corrupt-file errors.
+
+    Keep a grant with a past end time. The credential function refuses it, and the list
     leaves it out. Task 003 adds the startup end block and
     `finish_startup`. Do not call `finish_startup` in this packet.
 13. No log line, no `Debug` output and no response other than the issue
