@@ -4,6 +4,7 @@
 
 Implemented - 2026-09-28.
 
+- Changed by: ADR 0017
 - Revised: 2026-12-09. `LEASE_SECS` has a maximum of 86400. A larger value
   caused a panic in the timestamp format (security audit R6).
 

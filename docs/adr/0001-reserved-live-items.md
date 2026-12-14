@@ -4,6 +4,8 @@
 
 Implemented - 2026-10-04.
 
+- Changed by: ADR 0017
+
 Implemented 2026-10-04: reserved live items tasks 001 to 005 are done. The
 review is `docs/reviews/adr-0001-implementation-review.md`.
 

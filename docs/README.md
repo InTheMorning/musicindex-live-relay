@@ -55,6 +55,13 @@ station runs continuously.
 - [ADR 0015: The `musicindex` live value](adr/0015-the-musicindex-live-value.md)
   — Accepted. The `uri` `/v1/liveitems/{event_id}` gives a discovery
   document with the URLs of the listener routes, for Studio ADR 0323
+- [ADR 0016: A byte bound for the payloads that an event keeps](adr/0016-retained-payload-bounds.md)
+  — Accepted. One shared copy of each payload, and a byte cap on the replay
+  and on the pending listener updates
+- [ADR 0017: Grants for each event](adr/0017-grants-for-each-event.md)
+  — Proposed. A second token for a reserved event, for publisher ADR 0051.
+  The primary token issues, lists and revokes it, and an end block replaces
+  the snapshot of a grant at its end
 
 ## Archived ADRs
 

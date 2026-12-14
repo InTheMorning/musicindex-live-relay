@@ -4,6 +4,8 @@
 
 Accepted - 2026-12-09.
 
+- Changed by: ADR 0017
+
 The operator chose on 2026-12-09 a byte cap for each event, not one budget
 for the full relay. The operator also chose 1,000 as the new default of
 `MAX_ACTIVE_EVENTS`. The main session selected the cap values and the
