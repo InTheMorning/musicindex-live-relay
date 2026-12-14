@@ -86,8 +86,24 @@ dies, its stored token becomes invalid, and listeners must tune to a new event
 identifier. A reserved item survives a restart. See "Two classes of live item"
 below.
 
+ADR 0017 R-GRANT-6 stores grants and their end blocks in the state file.
+A restart serves the end block of the last grant sender for one lease period.
+A keepalive does not renew it and gets `409 lease_expired`. Only a publish
+replaces it.
+
 HitIt keeps its own registry of the events that it created. It reports a dead
 event to the operator and does not silently replace it.
+
+### A grant token is a second token
+
+ADR 0017 R-GRANT-1 and R-GRANT-2 give a reserved event a second token.
+Only the primary token can issue, list or revoke grants. A revoke response
+has `end_block_served`, which tells whether the relay served the end block.
+
+ADR 0017 R-GRANT-4 does not make sure that an end block pays nobody. The
+publisher must make the end block safe. The publisher's `dead_block_image`
+must not be a relay image. The relay does not keep that image for the end
+block.
 
 ### A payload has size limits
 
@@ -109,11 +125,13 @@ answers `404` and the relay has ephemeral items only.
 - An ephemeral item does not change. A restart or the idle TTL removes it.
   `POST /v1/liveitems` never writes to disk.
 - A reserved item writes its identity and its token hash to a SQLite state
-  file. The file never holds a payload, a snapshot, or a replay buffer.
+  file. ADR 0017 R-GRANT-6 also stores grants and end blocks there. The
+  file holds no snapshot or replay buffer.
 
 A reserved item survives a restart and the idle TTL. Its stored broadcaster
-token stays valid. The relay restores its identity, but not its snapshot, so
-after a restart it serves `{}` until the next publish:
+token stays valid. The relay restores its identity, but not its snapshot.
+When no grant sent the last block, it serves `{}` until the next publish
+(ADR 0017 R-GRANT-6):
 
 - `remoteValue` and Socket.IO give `{}`.
 - `GET /v1/liveitems/{event_id}/metadata` gives `404` with the error code

@@ -54,6 +54,9 @@ By default the relay binds to `127.0.0.1:8018`. It serves these routes at whatev
 | `GET` | `/v1/liveitems/{event_id}` | Listener | None | Gives the discovery document of the `musicindex` live value (ADR 0015). | The `musicindex` Live Value |
 | `POST` | `/v1/liveitems/{event_id}/metadata` | Broadcaster | Broadcaster token | Publishes the live value. | Publish Metadata |
 | `POST` | `/v1/liveitems/{event_id}/keepalive` | Broadcaster | Broadcaster token | Extends the lease (ADR 0002). | Keep The Event Alive |
+| `POST` | `/v1/liveitems/{event_id}/grants` | Broadcaster | Primary token | Issues a grant (ADR 0017). | Grants |
+| `GET` | `/v1/liveitems/{event_id}/grants` | Broadcaster | Primary token | Lists grants (ADR 0017). | Grants |
+| `DELETE` | `/v1/liveitems/{event_id}/grants/{grant_id}` | Broadcaster | Primary token | Revokes a grant (ADR 0017). | Grants |
 | `GET` | `/v1/liveitems/{event_id}/metadata` | Listener | None | Reads the latest live value on the instant timeline. | Read Latest Metadata |
 | `GET` | `/v1/liveitems/{event_id}/remoteValue` | Listener | None | Reads the latest live value on the listener timeline (ADR 0004). | Read Latest Metadata |
 | Socket.IO | `/socket.io/`, namespace `/event`, query `event_id` | Listener | None | Sends each `remoteValue` update on the listener timeline. | Subscribe With Socket.IO |
@@ -73,7 +76,7 @@ Base the public URLs advertised in RSS on the deployment's external origin. The 
 
 All live state is process-local. A restart of the process removes each ephemeral live item and its broadcaster token, each latest snapshot, and each replay buffer.
 
-A reserved live item also writes its identity to a SQLite state file. A restart restores the identity, but not the snapshot. See "Reserve Live Item" below.
+A reserved live item writes its identity and grants to a SQLite state file. A restart can serve a grant end block (ADR 0017 R-GRANT-6). See "Reserve Live Item" below.
 
 ### Error Bodies
 
@@ -113,6 +116,9 @@ The SSE stream and `GET /metadata` get the expiry immediately. Socket.IO and
 `{}` never arrives before the last block. Until then, they keep the last
 listener value. See "The Listener Timeline" below.
 
+When a live grant sent the snapshot, the relay first serves its end block (ADR 0017 R-GRANT-4).
+The `{}` follows the end block on each timeline.
+
 A background task checks all leases each second. After an expiry, the
 replay buffer does not serve the removed snapshot.
 
@@ -137,6 +143,11 @@ listener timeline gets the same update at that time plus the delay.
 The listener timeline keeps the order of the instant timeline. A publish
 with no header and no waiting update changes the listener value at once.
 This is the same behavior as before ADR 0004.
+
+ADR 0017 R-GRANT-4 protects a pending end block from replacement.
+A full list can hold one more update after each end block.
+Each end block can thus increase the count limit by one, and the byte limit
+by one end block.
 
 A client that pays from SSE pays before the listener hears the track.
 Only a client that waits for an in-band key can pay from SSE.
@@ -219,8 +230,9 @@ the request has no label, the response has no `label` field.
 
 The relay returns the broadcaster token one time only. The state file holds
 the event identifier, the SHA-256 hash of the token, the label, the creation
-time, and the item class. It never holds the token, a payload, a snapshot, a
-sequence number, or a replay buffer.
+time, and the item class. It also holds grants and their end blocks
+(ADR 0017 R-GRANT-6). It never holds a token, snapshot, sequence number,
+or replay buffer.
 
 A reserved item uses the same publish, keepalive, read, SSE, and Socket.IO
 routes as an ephemeral item. The lease applies to it in the same way.
@@ -245,19 +257,20 @@ stored broadcaster token stays valid after a restart. The relay logs the
 state file path and the count of restored items. It logs no identifier and no
 hash.
 
-A restored item has no snapshot, because the state file holds no payload. It
-is not on air until the next publish:
+ADR 0017 R-GRANT-6 keeps grants through a restart. The relay does not
+restore the earlier snapshot. If a grant sent the last block, the relay
+serves that grant's end block at startup, even if the grant expired while
+stopped. The end block starts at `seq` 1 and reaches the listener timeline
+at once. It stays for one lease period unless a publish replaces it. A
+keepalive does not renew it.
 
-- `GET /v1/liveitems/{event_id}/remoteValue` gives `200` with `{}`.
-- `GET /v1/liveitems/{event_id}/metadata` gives `404` with error code
-  `metadata_not_found`, as after a lease expiry.
-- A keepalive gives `409` with error code `lease_expired`.
-- Socket.IO sends `{}` at connect.
+If no grant sent the last block, the restored item has no snapshot. Until
+the next publish, `remoteValue` and Socket.IO give `{}`, the metadata read
+gives `404 metadata_not_found`, and a keepalive gives `409 lease_expired`.
+The sequence number starts at zero.
 
-The sequence number of a restored item starts again at zero. The first
-publish after a restart gives `seq` 1. The replay buffer is empty. An SSE
-client that keeps a `Last-Event-ID` from before the restart gets no replay,
-and the next `id` can be lower than its `Last-Event-ID`.
+The earlier replay buffer does not survive. An SSE client with an old
+`Last-Event-ID` can get no replay, and a new `id` can be lower.
 
 The idle TTL does not remove a reserved item. The lease applies to it. A
 lease expiry removes the snapshot, and the item and its identifier stay.
@@ -466,12 +479,157 @@ Status codes:
 - `401` when the bearer token is missing or malformed.
 - `403` when the bearer token is wrong.
 - `404` when the event does not exist.
-- `409` with error code `lease_expired` when the event holds no snapshot. Publish to bring the event back on air.
+- `409` with error code `lease_expired` when the event holds no snapshot, or when the snapshot is a grant end block (ADR 0017 R-GRANT-4). Publish to bring the event back on air.
 - `429` when the per-event publish rate limit is exceeded. A keepalive shares this limit with a publish.
 
 The relay matches the `Bearer` scheme without regard to case, such as `bearer` and `BEARER`, as for a publish. The `401`, `403` and `404` answers have the error codes of a publish.
 
 A keepalive never restores a removed snapshot. Only a publish brings an event back on air.
+
+### Grants
+
+ADR 0017 R-GRANT-1 defines grants for reserved events. Each route needs
+`Authorization: Bearer <primary_token>`. The primary token is the
+broadcaster token from the reserve response.
+
+#### Issue A Grant
+
+```http
+POST /v1/liveitems/{event_id}/grants
+Authorization: Bearer <primary_token>
+Content-Type: application/json
+```
+
+Request:
+
+```json
+{
+  "label": "DJ Sam, Friday",
+  "expires_in_secs": 14400,
+  "end_block": { "...": "the dead block of publisher ADR 0033" }
+}
+```
+
+The label has 1 to 64 characters and cannot contain only white space.
+`expires_in_secs` is optional and has a range of 60 to 31,622,400 seconds.
+Without it, the grant has no end time. The relay uses its own clock.
+The required `end_block` is an object with compact JSON of at most 8 KiB.
+The issue body limit is 12 KiB. Unknown keys are not permitted.
+
+Response `201`:
+
+```json
+{
+  "event_id": "AbCdEfGhIjKlMnOpQrStUv",
+  "grant_id": "WxYz0123456789AbCdEfGh",
+  "token": "the grant token",
+  "label": "DJ Sam, Friday",
+  "issued_at": "2026-12-14T18:00:00Z",
+  "expires_at": "2026-12-14T22:00:00Z"
+}
+```
+
+The relay returns the token only at issue and stores its SHA-256 hash.
+`expires_at` is RFC 3339 or `null` when the grant has no end time.
+
+#### List Grants
+
+```http
+GET /v1/liveitems/{event_id}/grants
+Authorization: Bearer <primary_token>
+```
+
+Send no request body. Response `200`:
+
+```json
+{
+  "event_id": "AbCdEfGhIjKlMnOpQrStUv",
+  "grants": [
+    {
+      "grant_id": "WxYz0123456789AbCdEfGh",
+      "label": "DJ Sam, Friday",
+      "issued_at": "2026-12-14T18:00:00Z",
+      "expires_at": "2026-12-14T22:00:00Z"
+    }
+  ]
+}
+```
+
+The list holds grants that have not ended, in issue time order.
+It gives no token, token hash or end block. Ignore unknown response keys.
+
+#### Revoke A Grant
+
+```http
+DELETE /v1/liveitems/{event_id}/grants/{grant_id}
+Authorization: Bearer <primary_token>
+```
+
+Send no request body. Response `200`:
+
+```json
+{
+  "event_id": "AbCdEfGhIjKlMnOpQrStUv",
+  "grant_id": "WxYz0123456789AbCdEfGh",
+  "revoked": true,
+  "end_block_served": true
+}
+```
+
+`end_block_served` is `true` if the relay served the grant's end block.
+
+#### Grant Checks And Status Codes
+
+ADR 0017 R-GRANT-1 gives this check order. The relay reads the body before
+the credential checks. Thus a declared body length above 12 KiB can get
+`413`, and a slow body can get `408`, before a credential error.
+
+1. Check the bearer header, then check that the event exists.
+2. Check the primary token, then check that the event is reserved.
+3. For issue, read and check the body, label and end block in that order.
+4. Check the grant rate limit, then the grant limit or grant identifier.
+5. For issue and revoke, write the state file.
+
+| Status and code | Route | Cause |
+|---|---|---|
+| `401 missing_bearer_token`, `invalid_authorization_header`, `invalid_bearer_token` | Each | The bearer header is missing or malformed. |
+| `404 event_not_found` | Each | The event does not exist. |
+| `403 grant_cannot_manage` | Each | A live grant token cannot manage grants. |
+| `403 invalid_token` | Each | The token is not the primary token or a live grant token. |
+| `409 event_not_reserved` | Each | The event is ephemeral. |
+| `408 request_body_timeout` | Issue | The body did not complete in time. |
+| `413 payload_too_large` | Issue | The body or end block exceeds its limit. A declared length error can have a plain text body. |
+| `400 invalid_body` | Issue | The body is not a JSON object. |
+| `400 invalid_grant` | Issue | A key, required field, field type or expiry is invalid. |
+| `400 invalid_label` | Issue | The label is empty, white space only or too long. |
+| `400 invalid_end_block` | Issue | The end block is not an object. |
+| `429 grant_rate_limited` | Each | The event used its grant request slots for this second. |
+| `409 grant_limit_reached` | Issue | The event has `MAX_GRANTS_PER_EVENT` live grants. |
+| `404 grant_not_found` | Revoke | The grant is absent or ended. |
+| `500 store_unavailable` | Issue, revoke | The state file write failed. The grant does not change. |
+
+#### Grant Access And End
+
+ADR 0017 R-GRANT-2 permits a grant token to publish a live value, send a
+keepalive, publish a display state and upload an image. The same checks
+apply as for the primary token. A grant token cannot manage grants. No event
+token can delete a reserved event. An ended grant token gets
+`403 invalid_token`.
+
+ADR 0017 R-GRANT-3 ends a grant at revoke or at its end time. The relay
+removes it from memory and the state file. A failed revoke write leaves the
+grant valid. An expiry write failure does not keep the grant valid. The relay
+retries the delete and removes expired grants at startup.
+
+ADR 0017 R-GRANT-4 serves the end block when the ended grant sent the last
+block. SSE and metadata get it at once. Socket.IO and `remoteValue` get it
+after the last publish delay. The end block does not renew the lease. A
+keepalive on an end block gets `409 lease_expired`, so the sender must
+publish again. A later lease expiry sends `{}` after it. If that grant sent
+the present display state, the relay sets it to `{"track": null}` and sends
+the change.
+A different sender's block or display state stays. The relay does not check
+payment destinations in the end block or keep its relay image.
 
 ### Read Latest Metadata
 
@@ -504,7 +662,8 @@ Status codes:
 - `404` with error code `metadata_not_found` when the event exists but holds
   no snapshot. The event has had no publish, or its lease is expired. See
   "The Lease" above. A reserved item that a restart restored has no
-  snapshot until its next publish.
+  snapshot until its next publish, unless startup served a grant end block
+  (ADR 0017 R-GRANT-6).
 
 The Socket.IO-compatible raw payload is also available at:
 
@@ -1188,10 +1347,11 @@ The relay reads configuration from environment variables.
 | `ADMIN_TOKEN` | not set | The operator credential for the reserve, list and delete routes of reserved items. Its minimum length is 16 bytes. When the operator does not set it, these routes answer `404` and the relay opens no state file. |
 | `STATE_FILE` | `/var/lib/musicindex-live-relay/reserved-items.sqlite3` | The SQLite file for reserved items. The relay opens it and restores the reserved items only when the operator sets `ADMIN_TOKEN`. The parent directory must exist and be writable. |
 | `MAX_RESERVED_ITEMS` | `100` | Maximum number of reserved items in the state file. |
+| `MAX_GRANTS_PER_EVENT` | `8` | Maximum number of live grants for each event (ADR 0017 R-GRANT-7). Must be 1 or more. |
 | `ARTWORK_MAX_BYTES` | `524288` | The body limit of an image upload, in bytes. See "Image Retention" above. |
 | `MAX_EVENT_IMAGES` | `8` | The highest count of images that one reserved item holds (ADR 0011). Must be 2 or more. See "Image Retention" above. |
 | `MAX_LISTENER_DELAY_SECS` | `300` | The highest value of the `Listener-Delay-Secs` header that a publish can send (ADR 0004). See "Publish Metadata" above. |
-| `MAX_PENDING_LISTENER_UPDATES` | `64` | The highest count of pending listener updates that the relay keeps for each event (ADR 0004). Must be 1 or more. See "The Listener Timeline" above. |
+| `MAX_PENDING_LISTENER_UPDATES` | `64` | The count limit for pending listener updates of each event (ADR 0004). ADR 0017 permits one more update after an end block. Must be 1 or more. See "The Listener Timeline" above. |
 | `TRUSTED_PROXIES` | `127.0.0.1,::1` | A comma-separated list of addresses and CIDR ranges that the relay trusts to set `X-Real-IP` (ADR 0007). See "The Client Address" below. |
 | `MAX_LISTENER_CONNECTIONS_PER_CLIENT` | `50` | The highest count of open `/events` and `/display/events` streams, and open Socket.IO connections, of one client address (ADR 0007). A value of 0 turns this limit off. See "The Client Address" below. |
 | `MAX_LISTENER_CONNECTS_PER_CLIENT_PER_SEC` | `10` | The highest count of new listener connections of one client address in one second (ADR 0007). These connections are `/events` streams, `/display/events` streams and Socket.IO connections. A value of 0 turns this limit off. See "The Client Address" below. |

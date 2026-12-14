@@ -99,6 +99,7 @@ sequence. Ready - 2026-12-14.
 - [001 — The grant store](tasks/grants-task-001-store.md)
 - [002 — The grant routes](tasks/grants-task-002-routes.md)
 - [003 — The end block](tasks/grants-task-003-end-block.md)
+- [004 — The user documents](tasks/grants-task-004-docs.md)
 
 ## Runbooks
 

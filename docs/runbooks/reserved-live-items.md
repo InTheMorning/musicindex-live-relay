@@ -270,15 +270,20 @@ the broadcaster token is not in a file on the relay host.
 ## Back Up The State File
 
 The state file holds the identifier, the label, the creation time and the
-token hash of each reserved item. It holds no payload and no token.
+token hash of each reserved item. ADR 0017 R-GRANT-6 adds grants and their
+end blocks. The file holds no token.
 
 **A lost state file kills every reserved item at the next restart.** Each
 stored broadcaster token becomes invalid. Each RSS feed that names a reserved
 item points to an event that does not exist. You must reserve each item
 again, give each publisher a new token, and change each feed.
 
-The relay writes the file only for a reserve and a delete. Make a backup after
-each reserve and each delete.
+The relay also writes the file for grant changes and grant sender changes.
+Make a backup after each reserve, delete, grant issue and grant revoke.
+
+ADR 0017 R-GRANT-6 migrates schema version 1 to version 2 at startup.
+Before the first start of that build, back up the version 1 state file.
+A rollback to a build that reads only version 1 needs that earlier backup.
 
 The state file has the mode `0600` (ADR 0009). Only the relay user or root
 can read it. Use the relay user or `sudo` for each command below, as shown.
@@ -306,8 +311,9 @@ A backup is a copy at one time. Know these two results before you restore one:
 The relay keeps the admin token in memory only. A rotation does not change the
 state file, and each broadcaster token stays valid.
 
-A rotation restarts the relay. Each ephemeral item dies, and each reserved item
-has no snapshot until its next publish. Rotate when no show is on air.
+A rotation restarts the relay. Each ephemeral item dies. A reserved item can
+serve a grant end block at startup (ADR 0017 R-GRANT-6). Rotate when no
+show is on air.
 
 1. Make a new token with 16 bytes or more: `openssl rand -base64 32`
 2. Put the new token in `/etc/musicindex-live-relay/admin.env`.
@@ -326,24 +332,28 @@ has no snapshot until its next publish. Rotate when no show is on air.
 
 ## What A Restart Looks Like
 
-A restart keeps each reserved item and its broadcaster token. The state file
-holds no payload, so a restored item has no snapshot. This is correct. It is
-not a defect. A restored snapshot can send listener payments to a track that
-stopped hours before.
+A restart keeps each reserved item, its broadcaster token and its grants
+(ADR 0017 R-GRANT-6). The relay does not restore the earlier snapshot. A
+restored snapshot can send listener payments to a track that stopped hours
+before. If a grant sent the last block, the relay serves its end block at
+startup. The end block starts at `seq` 1 and stays for one lease period. A
+keepalive does not renew it and gets `409 lease_expired`. Only a publish
+replaces it. The relay serves the end block even if the grant expired while
+the relay was stopped.
 
-Until the next publish, a restored item gives these answers:
+When no grant sent the last block, the restored item has no snapshot until
+the next publish:
 
 - `GET /v1/liveitems/{event_id}/remoteValue` gives `200` with `{}`.
 - Socket.IO sends `{}` at connect.
-- `GET /v1/liveitems/{event_id}/metadata` gives `404` with the error code
-  `metadata_not_found`. The item exists. Only the error code
-  `event_not_found` means that an item does not exist.
-- A keepalive gives `409` with the error code `lease_expired`. The
-  broadcaster must publish. A keepalive alone does not bring the item back
-  on air.
-- The sequence number starts again at zero. An SSE client that keeps an old
-  `Last-Event-ID` gets no replay.
-- The list shows no `last_publish_at` for the item.
+- `GET /v1/liveitems/{event_id}/metadata` gives `404 metadata_not_found`.
+  Only `event_not_found` means that the item does not exist.
+- A keepalive gives `409 lease_expired`. The broadcaster must publish.
+- The sequence number starts again at zero.
+
+The earlier replay buffer does not survive. An SSE client with an old
+`Last-Event-ID` can get no replay. The list shows no `last_publish_at`
+until the next publish.
 
 The first publish brings the item back on air with the same identifier.
 

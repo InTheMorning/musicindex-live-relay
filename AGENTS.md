@@ -25,9 +25,17 @@ work is open. It does not give the status of each ADR again.
 - An ephemeral event lives in memory only. A restart or the idle TTL removes
   it.
 - A reserved event survives a restart and the idle TTL (ADR 0001). A restart
-  restores its identity and its token hash, but never its snapshot. Until
+  restores its identity and its token hash, but not its snapshot. Until
   the next publish, `remoteValue` gives `{}` and the metadata read gives
-  `404 metadata_not_found`.
+  `404 metadata_not_found`. One exception: when a grant sent the last
+  block, the restart serves the end block of that grant for one lease
+  period (ADR 0017 R-GRANT-6).
+- The primary token of a reserved event issues, lists and revokes grants
+  (ADR 0017). A grant token publishes, sends a keepalive, publishes a
+  display state and uploads an image. At the end of a grant, the relay
+  replaces a block of that grant with its end block. The state file keeps
+  the grants, their end blocks and the last grant sender (schema version
+  2).
 - Only the operator makes a reserved event, with the admin token, until a
   subsequent identity decision (ADR 0001).
   - `POST /v1/liveitems/reserved` writes the identity of a reserved event
@@ -119,6 +127,9 @@ work is open. It does not give the status of each ADR again.
 - The release workflow of ADR 0010 has not run. The Docker build and the
   Arch job are open checks until the first tag.
 - HitIt has no packet yet to reserve an event from the app.
+- ADR 0017 §Verification After Implementation needs the deployed relay.
+  The operator deploys. The publisher then does the check on the test
+  station.
 - The broadcaster identity model is open. The options are in
   `docs/research/broadcaster-identity-options.md`. It needs an ADR before the
   relay accepts other broadcasters.
@@ -198,9 +209,14 @@ Each rule names its owner. A rule marked "Advisory" has no owning decision.
 This service carries payment routing to listener apps. A stale snapshot
 sends listener boosts to a track that is not playing.
 
-- A restart never restores a snapshot (ADR 0001, ADR 0002).
-- Token comparison is constant time with `subtle` (ADR 0001 §Invariants,
-  guard `src/lib.rs` `both_token_checks_use_the_constant_time_comparison`).
+- A restart restores no snapshot (ADR 0001, ADR 0002). The one exception is
+  the end block of the last grant sender, which pays nobody (ADR 0017
+  R-GRANT-6).
+- No block of a grant reaches a timeline after the end block of that grant
+  (ADR 0017 R-GRANT-3, R-GRANT-4).
+- Token comparison is constant time with `subtle`. One function compares
+  the primary token and each grant token (ADR 0017 R-GRANT-8, guard
+  `src/lib.rs` `both_token_checks_use_the_constant_time_comparison`).
 - The relay stores a SHA-256 hash of a token and never the token (ADR 0001
   §Invariants, guard `tests/api.rs`
   `the_state_file_holds_the_token_hash_and_never_the_token`).
