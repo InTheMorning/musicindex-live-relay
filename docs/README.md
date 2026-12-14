@@ -59,7 +59,7 @@ station runs continuously.
   — Accepted. One shared copy of each payload, and a byte cap on the replay
   and on the pending listener updates
 - [ADR 0017: Grants for each event](adr/0017-grants-for-each-event.md)
-  — Proposed. A second token for a reserved event, for publisher ADR 0051.
+  — Accepted. A second token for a reserved event, for publisher ADR 0051.
   The primary token issues, lists and revokes it, and an end block replaces
   the snapshot of a grant at its end
 

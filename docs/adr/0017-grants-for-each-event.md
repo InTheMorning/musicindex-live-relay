@@ -2,12 +2,13 @@
 
 ## Status
 
-Proposed - 2026-12-14.
+Accepted - 2026-12-14.
 
-The orchestrator sent the request of publisher ADR 0051 (Accepted on
-2026-12-14) on 2026-12-14. The main session wrote this record. The
-operator reviews it. No implementation starts before the operator accepts
-it.
+The operator accepted this record on 2026-12-14, at commit `8ee469a`.
+
+Proposed 2026-12-14. The orchestrator sent the request of publisher ADR
+0051 (Accepted on 2026-12-14) on 2026-12-14. The main session wrote this
+record.
 
 - Changes: ADR 0001 §Invariants, items "No payload, snapshot, or replay
   buffer reaches disk" and "A route that writes to durable storage needs the
