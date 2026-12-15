@@ -93,8 +93,8 @@ sequential. Ready - 2026-10-06.
 - [002 — The listener timeline](tasks/listener-timeline-task-002-listener-timeline.md)
 - [003 — Expiry, delete and documents](tasks/listener-timeline-task-003-expiry-delete-and-docs.md)
 
-Packets for the grants of ADR 0017. ADR 0017 governs them. Do them in
-sequence. Ready - 2026-12-14.
+Packets for the grants of ADR 0017. ADR 0017 governs them. Done -
+2026-12-14. The check on the test station stays open until a deploy.
 
 - [001 — The grant store](tasks/grants-task-001-store.md)
 - [002 — The grant routes](tasks/grants-task-002-routes.md)
@@ -103,8 +103,9 @@ sequence. Ready - 2026-12-14.
 
 ## Runbooks
 
-- [Reserved live items](runbooks/reserved-live-items.md) — reserve, back up,
-  rotate the admin token, restart, delete, and recover a corrupt state file
+- [Reserved live items](runbooks/reserved-live-items.md) — reserve, give and
+  revoke a grant, back up, rotate the admin token, restart, delete, and
+  recover a corrupt state file
 
 ## Reviews
 

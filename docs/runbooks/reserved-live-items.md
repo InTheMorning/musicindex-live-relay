@@ -1,7 +1,8 @@
 # Reserved Live Items Runbook
 
 This runbook is for the operator of the relay. It covers the reserved live
-items of ADR 0001. `README.md` is the full API reference.
+items of ADR 0001 and their grants (ADR 0017). `README.md` is the full API
+reference.
 
 The commands use these values. Change them for your host.
 
@@ -266,6 +267,77 @@ the broadcaster token is not in a file on the relay host.
 - The state file is in the volume. Copy it with
   `docker compose cp live-relay:/var/lib/musicindex-live-relay/reserved-items.sqlite3 FILE`
   while the service is stopped.
+
+## Give A Grant To A Guest Broadcaster
+
+A grant is a second token for one reserved item (ADR 0017). A guest
+broadcaster publishes with the grant token. The primary token stays with
+you. Only the primary token can issue, list or revoke a grant. A relay
+without `ADMIN_TOKEN` has no reserved items, so it has no grants.
+
+At the end of a grant, the relay replaces a block of that grant with the
+end block of the grant. The relay does not examine the end block. Use an
+end block that pays nobody. The publisher sends its dead block (publisher
+ADR 0033) when it issues a grant. The commands below use `{}`, which pays
+nobody.
+
+Run these commands on the computer that has the publisher and the primary
+token. The token goes to `curl` through SSH and a pipe, not as a command
+argument. The commands use the token file of the publisher target `mixxx`.
+
+1. Set a file mask that keeps new files private: `umask 077`
+2. Put the event identifier in a shell variable. Type `read -r event_id`,
+   push Enter, paste the identifier and push Enter again.
+3. Issue a grant for four hours, with the label `guest DJ`:
+
+   ```sh
+   sed 's/^/Authorization: Bearer /' "$HOME/.config/musicindex-live-publisher/mixxx/tokens/default.token" | ssh relay-host "curl -sS -X POST -H @- -H 'Content-Type: application/json' -d '{\"label\":\"guest DJ\",\"expires_in_secs\":14400,\"end_block\":{}}' http://127.0.0.1:8018/v1/liveitems/$event_id/grants" > "$HOME/grant.json"
+   ```
+
+4. Make sure that the response has the two keys. This command does not
+   print the token:
+
+   ```sh
+   jq 'has("grant_id") and has("token")' "$HOME/grant.json"
+   ```
+
+5. Make sure that the output is `true`. If it is not, read the error code:
+   `jq .error "$HOME/grant.json"`. The error code `grant_limit_reached`
+   means that the item has `MAX_GRANTS_PER_EVENT` live grants. The error
+   code `event_not_reserved` means that the item is ephemeral.
+6. Read the grant identifier and the end time:
+   `jq '{grant_id, expires_at}' "$HOME/grant.json"`. Keep the grant
+   identifier for a revoke.
+7. Give the token to the guest on a private channel:
+   `jq -r .token "$HOME/grant.json"`. The guest writes it to the token file
+   of their publisher target. The relay shows the token one time only.
+8. Delete the response file: `shred -u "$HOME/grant.json"`
+
+To see the live grants of the item, run this command. The list gives no
+token:
+
+```sh
+sed 's/^/Authorization: Bearer /' "$HOME/.config/musicindex-live-publisher/mixxx/tokens/default.token" | ssh relay-host "curl -sS -H @- http://127.0.0.1:8018/v1/liveitems/$event_id/grants" | jq .
+```
+
+To stop a grant before its end time, revoke it. Put the grant identifier in
+a shell variable first: type `read -r grant_id`, push Enter, paste the
+identifier and push Enter again. Then run this command:
+
+```sh
+sed 's/^/Authorization: Bearer /' "$HOME/.config/musicindex-live-publisher/mixxx/tokens/default.token" | ssh relay-host "curl -sS -X DELETE -H @- http://127.0.0.1:8018/v1/liveitems/$event_id/grants/$grant_id" | jq .
+```
+
+The response has `"revoked": true`. When the guest sent the last block,
+`end_block_served` is `true`, and listeners get the end block. The guest
+token then gets `403 invalid_token`. The error code `grant_not_found`
+means that the grant ended before the revoke.
+
+After the end of a grant, a keepalive gets `409 lease_expired` while the end
+block is on air. Publish with the primary token to go back on air.
+
+Make a backup of the state file after each issue and each revoke. See "Back
+Up The State File".
 
 ## Back Up The State File
 
