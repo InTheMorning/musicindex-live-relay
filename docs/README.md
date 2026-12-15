@@ -59,7 +59,7 @@ station runs continuously.
   — Accepted. One shared copy of each payload, and a byte cap on the replay
   and on the pending listener updates
 - [ADR 0017: Grants for each event](adr/0017-grants-for-each-event.md)
-  — Accepted. A second token for a reserved event, for publisher ADR 0051.
+  — Implemented. A second token for a reserved event, for publisher ADR 0051.
   The primary token issues, lists and revokes it, and an end block replaces
   the snapshot of a grant at its end
 
@@ -94,7 +94,7 @@ sequential. Ready - 2026-10-06.
 - [003 — Expiry, delete and documents](tasks/listener-timeline-task-003-expiry-delete-and-docs.md)
 
 Packets for the grants of ADR 0017. ADR 0017 governs them. Done -
-2026-12-14. The check on the test station stays open until a deploy.
+2026-12-14. The check on the test station passed on 2026-12-15.
 
 - [001 — The grant store](tasks/grants-task-001-store.md)
 - [002 — The grant routes](tasks/grants-task-002-routes.md)

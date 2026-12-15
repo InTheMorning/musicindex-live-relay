@@ -2,7 +2,12 @@
 
 ## Status
 
-Accepted - 2026-12-14.
+Implemented - 2026-12-15.
+
+Implemented 2026-12-15: commits `f63d2d9`, `83ca1bc` and `2d8dd84`. The
+five manual steps of §Verification After Implementation passed on the
+deployed relay on 2026-12-15. The evidence is in the publisher repository,
+commit `97d733f`, `docs/runbooks/test-station-log.md` steps 83 to 87.
 
 The operator accepted this record on 2026-12-14, at commit `8ee469a`.
 
