@@ -5104,15 +5104,14 @@ mod reserved {
             assert_eq!(chunk_data(&chunk), json!({}));
             assert_no_frame(&mut events).await;
 
-            // The replay buffer of `/events` holds no display state.
+            // The replay buffer of `/events` holds no display state. It also
+            // holds no block of the lease that ended (ADR 0002 §Invariants).
             let response = open_stream(router.clone(), events_uri, Some("0")).await;
             let mut replay = response.into_body();
-            for expected in [json!({ "title": "on air" }), json!({})] {
-                let chunk = next_sse_chunk(&mut replay).await;
-                assert!(chunk.contains("event: remoteValue"), "{chunk}");
-                assert!(!chunk.contains("display"), "{chunk}");
-                assert_eq!(chunk_data(&chunk), expected);
-            }
+            let chunk = next_sse_chunk(&mut replay).await;
+            assert!(chunk.contains("event: remoteValue"), "{chunk}");
+            assert!(!chunk.contains("display"), "{chunk}");
+            assert_eq!(chunk_data(&chunk), json!({}));
             assert_no_frame(&mut replay).await;
         }
 

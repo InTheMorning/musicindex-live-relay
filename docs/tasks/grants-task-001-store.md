@@ -1,6 +1,6 @@
 # Grants Task 001: The Grant Store And Schema Version 2
 
-Status: Ready - 2026-12-14.
+Status: Done - 2026-12-14.
 
 ADR 0017 governs this packet. Each criterion is mechanical. No criterion
 is visual.

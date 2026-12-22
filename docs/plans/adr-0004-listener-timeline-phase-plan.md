@@ -1,6 +1,6 @@
 # ADR 0004 Listener Timeline: Phase Plan
 
-Status: Ready - 2026-10-06. This plan does not make rules. ADR 0004 owns
+Status: Implemented - 2026-10-06. This plan does not make rules. ADR 0004 owns
 them, and the operator accepted it on 2026-10-06.
 
 ## Goal

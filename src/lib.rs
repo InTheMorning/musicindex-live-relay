@@ -2365,6 +2365,11 @@ impl RelayState {
                     .await;
                 continue;
             }
+            // The replay must not serve a block of the lease that ended
+            // (ADR 0002 §Invariants). An SSE client with an old
+            // `Last-Event-ID` then gets only the end block of a grant, if
+            // one applies, and the `{}`.
+            inner.replay.clear();
             let was_grant = matches!(inner.last_sender, Some(Sender::Grant(_)));
             let end_block = match &inner.last_sender {
                 Some(Sender::Grant(id)) => grants
@@ -5812,6 +5817,47 @@ mod tests {
             serde_json::from_str::<Value>(replayed.metadata.get()).expect("valid metadata"),
             json!({})
         );
+    }
+
+    #[tokio::test]
+    async fn sse_reconnect_from_zero_after_expiry_receives_no_old_block() {
+        let (state, clock) = test_state_with_lease(1, 10);
+        let created = state.create_event().await.expect("create event");
+        for title in ["First", "Second"] {
+            state
+                .publish_metadata(
+                    &created.event_id,
+                    &created.broadcaster_token,
+                    Ok(0),
+                    PublishMetadataRequest(json!({
+                        "title": title,
+                        "value": {"destinations": [{"address": "node", "split": 100}]},
+                    })),
+                )
+                .await
+                .expect("publish");
+        }
+
+        clock.store(11, Ordering::SeqCst);
+        assert_eq!(state.expire_leases().await, 1);
+
+        let subscription = state
+            .subscribe(&created.event_id, Some(0), NO_CONNECT_INFO_ADDR)
+            .await
+            .expect("subscribe with the last-event-id 0 after the expiry");
+
+        let replayed: Vec<Value> = subscription
+            .replay
+            .iter()
+            .map(|snapshot| serde_json::from_str(snapshot.metadata.get()).expect("valid metadata"))
+            .collect();
+        assert_eq!(
+            replayed,
+            vec![json!({})],
+            "ADR 0002 §Invariants: after a lease expires, the replay must not serve the old \
+             snapshot. Clear `LiveEventInner::replay` in `RelayState::expire_leases`."
+        );
+        assert_eq!(subscription.replay[0].seq, 3);
     }
 
     #[tokio::test]

@@ -82,12 +82,13 @@ packets are in `archive/tasks/`. Read them for research only.
 ## Plans
 
 - [Listener timeline phase plan](plans/adr-0004-listener-timeline-phase-plan.md)
-  — Ready. Three packets
+  — Implemented - 2026-10-06. Three packets. The visual gate of ADR 0004
+  is open
 
 ## Tasks
 
 Packets for the listener timeline plan. ADR 0004 governs them. Strictly
-sequential. Ready - 2026-10-06.
+sequential. Implemented - 2026-10-06.
 
 - [001 — The delay header](tasks/listener-timeline-task-001-delay-header.md)
 - [002 — The listener timeline](tasks/listener-timeline-task-002-listener-timeline.md)
